@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import plistlib
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -225,25 +226,30 @@ class ManagerValidationGuiTests(unittest.TestCase):
                 file = app / path
                 file.parent.mkdir(parents=True, exist_ok=True)
                 file.write_bytes(b"fixture")
+            pins = {"runtimeManifest": launcher.sha(app / launcher.MANIFEST)}
             (app / launcher.INFO).write_bytes(plistlib.dumps(dict(CFBundleIdentifier=launcher.BUNDLE_ID,
-                                                                  CFBundleExecutable=launcher.GUI.name)))
+                                                                  CFBundleExecutable=launcher.GUI.name,
+                                                                  ExhibitOSValidationInputs=pins,
+                                                                  ExhibitOSValidationProfile=str(profile))))
             with patch.object(launcher, "APP", app), patch.object(launcher, "output", return_value="Signature=adhoc") as run, \
                  patch.object(launcher, "launch_services_has_app") as services:
                 with self.assertRaisesRegex(launcher.ValidationError, "Unexpected signer"):
-                    launcher.launch(app, profile, {})
+                    launcher.launch(app, profile, pins)
                 run.assert_called_once_with(launcher.CODESIGN, "--display", "--verbose=4", str(app))
                 services.assert_not_called()
 
     def test_rejects_wrong_bundle_id_before_signature_verification(self):
         with tempfile.TemporaryDirectory() as temp:
-            app = Path(temp).resolve() / "Wrong.app"
+            root = Path(temp).resolve()
+            app, profile = root / "Wrong.app", root / "profile"
+            profile.mkdir()
             info = app / launcher.INFO
             info.parent.mkdir(parents=True)
             info.write_bytes(plistlib.dumps(dict(CFBundleIdentifier="org.exhibitos.manager.other",
                                                  CFBundleExecutable=launcher.GUI.name)))
             with patch.object(launcher, "verify_signature") as verify:
                 with self.assertRaisesRegex(launcher.ValidationError, "bundle identifier"):
-                    launcher.verify_bundle(app, Path("/invalid-profile"), {})
+                    launcher.verify_bundle(app, profile, {})
                 verify.assert_not_called()
 
     def test_rejects_ad_hoc_signature(self):
@@ -310,6 +316,84 @@ class ManagerValidationGuiTests(unittest.TestCase):
                 with self.assertRaisesRegex(launcher.ValidationError, "differs from"):
                     launcher.launch(app, profile, pins)
                 pids.assert_not_called()
+
+    def test_fresh_prepare_refuses_changed_assembly_before_development_signing(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            app, profile, binary, runtime = (root / name for name in ("fixed.app", "profile", "bin", "runtime"))
+            profile.mkdir()
+            binary.write_bytes(b"build fixture")
+            binary.chmod(0o700)
+            runtime.mkdir()
+            manifest = runtime / "manifest.json"
+            manifest.write_text('{"mode":"local-validation","redistributionQualified":false}')
+            pins = dict(unsignedGUI=launcher.sha(binary), unsignedHelper=launcher.sha(binary),
+                        runtimeManifest=launcher.sha(manifest))
+            external_info = root / "external.plist"
+            outside = plistlib.dumps({"kept": True})
+            external_info.write_bytes(outside)
+            external_info.chmod(0o600)
+            linked_files = {
+                "plist-hardlink": (launcher.INFO, external_info),
+                "gui-hardlink": (launcher.GUI, binary),
+                "helper-hardlink": (launcher.HELPER, binary),
+            }
+            for fault, message in (("runtime", "runtime pins differ"),
+                                   ("helper", "helper inventory"),
+                                   ("plist-link", "private regular assembly file"),
+                                   ("isolated-binding", "foreign launch binding"),
+                                   *((fault, "private regular assembly file") for fault in linked_files)):
+                with self.subTest(fault=fault):
+                    def assemble(*args):
+                        self.assertEqual(args[0], "/usr/bin/python3", "Signing was called for an invalid assembly")
+                        result = subprocess.check_output([sys.executable, "-B", *args[3:]], text=True)
+                        candidate = Path(args[args.index("--app") + 1])
+                        info_path = candidate / launcher.INFO
+                        if fault == "runtime":
+                            (candidate / launcher.MANIFEST).write_bytes(b"wrong fixture runtime")
+                        elif fault == "helper":
+                            helper = candidate / launcher.HELPER
+                            helper.unlink()
+                            helper.symlink_to(binary)
+                        elif fault == "plist-link":
+                            info_path.unlink()
+                            info_path.symlink_to(external_info)
+                        elif fault in linked_files:
+                            leaf, source = linked_files[fault]
+                            (candidate / leaf).unlink()
+                            os.link(source, candidate / leaf)
+                        else:
+                            info = plistlib.loads(info_path.read_bytes())
+                            info["ExhibitOSIsolatedValidationBinding"] = {"version": 1}
+                            info_path.write_bytes(plistlib.dumps(info))
+                        return result
+
+                    with patch.object(launcher, "APP", app), patch.object(launcher, "output", side_effect=assemble) as run, \
+                         patch.object(launcher, "pids", return_value=set()), \
+                         patch.object(launcher, "launch_services_has_app", return_value=False):
+                        with self.assertRaisesRegex(launcher.ValidationError, message):
+                            launcher.prepare(profile, pins, binary, binary, runtime)
+                        self.assertEqual(run.call_count, 1)
+                        self.assertFalse(app.exists())
+                        self.assertEqual(external_info.read_bytes(), outside)
+                        self.assertEqual(stat.S_IMODE(external_info.stat().st_mode), 0o600)
+                        self.assertEqual(binary.read_bytes(), b"build fixture")
+                        self.assertEqual(stat.S_IMODE(binary.stat().st_mode), 0o700)
+
+    def test_prepare_and_launch_refuse_an_overlapping_profile_before_tools(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            app = root / "fixed.app"
+            profile = app / "nested-profile"
+            profile.mkdir(parents=True)
+            with patch.object(launcher, "APP", app), patch.object(launcher, "output") as run:
+                for invalid in (profile, app, root):
+                    with self.subTest(profile=invalid):
+                        with self.assertRaisesRegex(launcher.ValidationError, "separate validation profile"):
+                            launcher.prepare(invalid, {}, root / "gui", root / "helper", root / "runtime")
+                        with self.assertRaisesRegex(launcher.ValidationError, "separate validation profile"):
+                            launcher.launch(app, invalid, {})
+                run.assert_not_called()
 
     def test_legal_input_refuses_wrong_pin_unlisted_file_and_link(self):
         with tempfile.TemporaryDirectory() as temp:
