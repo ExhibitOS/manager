@@ -128,25 +128,48 @@ def verify_signature(path, identifier):
         ) from None
 
 
-def verify_bundle(bundle, profile, pins):
+def bundle_info(bundle):
     require(bundle.is_dir() and bundle.resolve() == bundle,
             f"Missing or redirected validation bundle: {bundle}. Prepare the approved fixed bundle first.")
-    info = plistlib.loads((bundle / INFO).read_bytes())
+    path = bundle / INFO
+    require(path.is_file() and path.resolve(strict=True) == path,
+            "The validation Info.plist is missing or redirected.")
+    info = plistlib.loads(path.read_bytes())
+    require(isinstance(info, dict)
+            and "ExhibitOSLocalInstalledCLI" not in info and "ExhibitOSIsolatedValidationBinding" not in info,
+            "The validation bundle contains a foreign launch binding. Assemble the fixed validation bundle.")
+    return info
+
+
+def verify_profile(profile, bundle):
+    require(profile.is_absolute() and profile.resolve(strict=True) == profile and profile.is_dir(),
+            "The signed validation profile path is missing or redirected.")
+    require(profile != bundle and profile not in bundle.parents and bundle not in profile.parents,
+            "Use a separate validation profile outside the app bundle and its ancestors.")
+
+
+def verify_bundle_binding(bundle, profile, pins):
+    verify_profile(profile, bundle)
+    info = bundle_info(bundle)
     require(info.get("CFBundleIdentifier") == BUNDLE_ID
             and info.get("CFBundleExecutable") == GUI.name,
             f"Unexpected bundle identifier or executable. Prepare {BUNDLE_ID} with this launcher.")
     require(set((bundle / HELPER.parent).iterdir()) == {bundle / HELPER}
-            and (bundle / HELPER).is_file() and not (bundle / HELPER).is_symlink(),
+            and (bundle / HELPER).is_file() and (bundle / HELPER).resolve(strict=True) == bundle / HELPER,
             "Unexpected validation helper inventory. Prepare the fixed bundle with the reviewed native helper.")
-    require(all((bundle / path).is_file() and (bundle / path).resolve() == bundle / path
+    require(all((bundle / path).is_file() and (bundle / path).resolve(strict=True) == bundle / path
                 for path in (GUI, MANIFEST)),
             "The validation executable or runtime manifest is missing or redirected. Re-prepare the fixed bundle.")
-    verify_signature(bundle, BUNDLE_ID)
-    verify_signature(bundle / HELPER, HELPER.name)
     require(info.get("ExhibitOSValidationInputs") == pins and sha(bundle / MANIFEST) == pins["runtimeManifest"],
             "Validation build or runtime pins differ. Prepare the fixed bundle with the reviewed artifacts.")
     require(info.get("ExhibitOSValidationProfile") == str(profile),
             "The signed bundle is bound to a different validation profile. Prepare it with the intended profile.")
+
+
+def verify_bundle(bundle, profile, pins):
+    verify_bundle_binding(bundle, profile, pins)
+    verify_signature(bundle, BUNDLE_ID)
+    verify_signature(bundle / HELPER, HELPER.name)
     legal, inventory = bundle / LEGAL, bundle / LEGAL_INVENTORY
     if "legalInventory" in pins:
         _, files = read_legal_inventory(inventory, pins["legalInventory"])
@@ -535,6 +558,7 @@ def clone_publication(candidate, destination, profile, pins):
 
 
 def prepare(profile, pins, gui, helper, runtime, legal=None, inventory=None, scene_capture_cli=False, staging_root=None, staged_app=None):
+    verify_profile(profile, APP)
     pinned_legal = "legalInventory" in pins
     require((legal is not None) == pinned_legal and (inventory is not None) == pinned_legal,
             "Legal resources, inventory and its reviewed SHA-256 must be supplied together.")
@@ -603,13 +627,14 @@ def prepare(profile, pins, gui, helper, runtime, legal=None, inventory=None, sce
                 verify_legal_resources(candidate / LEGAL, legal_files)
                 (candidate / LEGAL_INVENTORY).write_bytes(inventory_bytes)
             info_path = candidate / INFO
-            info = plistlib.loads(info_path.read_bytes())
+            info = bundle_info(candidate)
             info.update(CFBundleIdentifier=BUNDLE_ID, CFBundleName="ExhibitOS Manager Validation",
                         CFBundleDisplayName="ExhibitOS Manager Validation", ExhibitOSValidationProfile=str(profile),
                         CFBundleExecutable=GUI.name, ExhibitOSValidationInputs=pins)
             if scene_capture_cli:
                 info["ExhibitOSValidationSceneCaptureCLI"] = pins["unsignedGUI"]
             info_path.write_bytes(plistlib.dumps(info))
+            verify_bundle_binding(candidate, profile, pins)
             require(sha(candidate / GUI) == pins["unsignedGUI"] and sha(candidate / HELPER) == pins["unsignedHelper"],
                     "Assembled executable hashes differ from the reviewed build.")
             (candidate / GUI).chmod(0o755)
@@ -665,6 +690,7 @@ def signed_stage_sha(bundle):
 
 def publish_stage(candidate, profile, pins, stage_sha, launch_receipt, launch_receipt_sha):
     check_fixed_path(APP)
+    verify_profile(profile, APP)
     require(candidate.is_absolute() and candidate.resolve(strict=True) == candidate
             and candidate != APP and APP not in candidate.parents and candidate not in APP.parents
             and candidate.is_dir(),
@@ -675,9 +701,6 @@ def publish_stage(candidate, profile, pins, stage_sha, launch_receipt, launch_re
     require(all(site.st_uid == os.geteuid() and stat.S_IMODE(site.st_mode) == 0o700 for site in sites)
             and candidate.stat().st_uid == os.geteuid(),
             "Use owned private directories for the signed stage and fixed app.")
-    require(profile.is_absolute() and profile.resolve(strict=True) == profile and profile.is_dir()
-            and candidate not in profile.parents and APP not in profile.parents,
-            "Use the canonical existing target validation profile outside both app bundles.")
 
     def verify_candidate(bundle):
         verify_bundle(bundle, profile, pins)
@@ -701,8 +724,6 @@ def publish_stage(candidate, profile, pins, stage_sha, launch_receipt, launch_re
 
 def preflight(bundle, profile, pins):
     check_fixed_path(bundle)
-    require(profile.is_absolute() and profile.resolve(strict=True) == profile and profile.is_dir(),
-            "The signed validation profile path is missing or redirected.")
     verify_bundle(bundle, profile, pins)
 
 
@@ -890,8 +911,6 @@ def main():
         with os.fdopen(lock_fd, "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if args.action == "prepare":
-                require(args.profile.resolve(strict=True) == args.profile and args.profile.is_dir(),
-                        "Use the canonical existing validation profile.")
                 prepare(args.profile, pins, args.gui, args.helper, args.runtime, *legal_paths,
                         scene_capture_cli=args.scene_capture_cli, staging_root=args.staging_root, staged_app=args.staged_app)
             result = dict(app=str(APP), bundleId=BUNDLE_ID, profile=str(args.profile), pins=pins)
