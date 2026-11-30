@@ -1249,9 +1249,9 @@ const QUIET_OAK_FLOOR_SCHEMA: (&str, u64, &str) = (
 const QUIET_OAK_FLOOR_LINE_LEDGER_SHA256: &str = "5153b6fdbc262846a63511f8e996bc05e4761b25da799286cf2292bcc97d4095";
 #[cfg(all(feature = "workspace-v5-owner-validation", debug_assertions, target_os = "macos"))]
 pub(crate) const QUIET_OAK_FLOOR_RUNTIME: RuntimeTuple = (
-    "5a974f1dd6227f7e157ebc61e7e32696dea4367b",
+    "360935fca7f93128d03dfe42d29040b1f6b74819",
     "c93828d6410117b9a3ffa40c2dc9a72d47742ce5b60c4ba1f951d439b22e459c",
-    "dd0bc8ebe8ca7bfac36cfcc8106dc632447e481f5a98479d2829081403ace946",
+    "56747f549411e4337df0fa379a8d25912952aa84f1b004addf523899dca1df68",
 );
 
 pub(crate) fn quiet_oak_floor_host_matches(tuple: (&str, &str, &str)) -> bool {
@@ -3195,6 +3195,11 @@ pub(crate) mod normal_oex_release_declaration_tests {
 
     #[test]
     fn quiet_oak_floor_files_cannot_reclassify_another_payload() {
+        assert!(!quiet_oak_floor_host_matches((
+            "5a974f1dd6227f7e157ebc61e7e32696dea4367b",
+            "c93828d6410117b9a3ffa40c2dc9a72d47742ce5b60c4ba1f951d439b22e459c",
+            "dd0bc8ebe8ca7bfac36cfcc8106dc632447e481f5a98479d2829081403ace946",
+        )));
         for path in [QUIET_OAK_FLOOR_MARKER.0, QUIET_OAK_FLOOR_SCHEMA.0] {
             let mut payload = combined_thumbnail_payload(COMBINED_THUMBNAIL_TARGET);
             payload.manifest.files.push(furnishing_ledger_file(path.into()));

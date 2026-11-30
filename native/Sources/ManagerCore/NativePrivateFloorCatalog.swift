@@ -51,7 +51,7 @@ public struct NativePrivateFloorCatalog: Equatable, Sendable {
                   "cfe1faba63dc6d41e2451ad8bf8870d197a48e1b6d234850bdbad16c23083b59",
                   "6be2d5969462e4961e9ecbd3b6417936f2f075de1fbc3626d1b4f19cde7e65ec",
                   "66c6bc51aae3d41bead2dad08b8375178977a8f8c798df6e8cd95cda38f00874",
-                  "dd0bc8ebe8ca7bfac36cfcc8106dc632447e481f5a98479d2829081403ace946"].contains(manifestSHA256 ?? "")
+                  "56747f549411e4337df0fa379a8d25912952aa84f1b004addf523899dca1df68"].contains(manifestSHA256 ?? "")
     }
 
     public init(value: DocumentValue, tenantId: String, admitsActiveRelease: Bool = false) throws {
