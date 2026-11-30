@@ -250,7 +250,8 @@ fn ordinary_inherited_hayes(payload: &Payload, start: Option<FurnishingStart>) -
             payload.context().source_commit.as_str(), payload.producer_sha256(), payload.context().manifest_sha256.as_str()));
     (payload.current_rail_payload() && start == Some(FurnishingStart::Reopen))
         || fresh_contact
-        || (payload.current_default_catalogue_runtime() && matches!(start, Some(FurnishingStart::Initialize | FurnishingStart::Reopen)))
+        || ((payload.current_default_catalogue_runtime() || payload.quiet_oak_floor_runtime())
+            && matches!(start, Some(FurnishingStart::Initialize | FurnishingStart::Reopen)))
         || (payload.retained_furnishing_catalog().is_some()
         && matches!(start, Some(FurnishingStart::Reopen | FurnishingStart::Upgrade040To044 | FurnishingStart::Upgrade044To045)))
         || (payload.ordinary_fresh_furnishing()
@@ -1356,6 +1357,20 @@ fn exists(path: &Path) -> Result<bool> {
         Err(_) => Err(err("NATIVE_JOURNAL_UNAVAILABLE")),
     }
 }
+pub(crate) fn check_quiet_oak_floor_empty_root(root: &Path) -> Result<()> {
+    for name in [
+        "native-current-run.json", "native-runs", "native-database", "blobs", "config",
+        "native-restore-current.json", "native-target-preparation-current.json",
+        "native-legacy-migration-current.json", WORKSPACE_FURNISHING_INITIALIZATION,
+        furnishing_lifetime::NAME,
+    ] {
+        if exists(&root.join(name))? {
+            return Err(err("NATIVE_FRESH_WORKSPACE_REQUIRED"));
+        }
+    }
+    Ok(())
+}
+
 /// Read-only orphan guard. Callers must hold the root operation fence; it does
 /// not inspect environment credentials, start a process, or confer authority.
 pub(crate) fn check_interrupted_root(root: &Path) -> Result<()> {
@@ -1661,6 +1676,28 @@ mod selected_empty_root_tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
+    fn quiet_oak_floor_empty_root_refuses_existing_owner_state() {
+        let root = std::env::temp_dir().join(format!("exhibitos-quiet-oak-empty-{}", Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(check_quiet_oak_floor_empty_root(&root).is_ok());
+        for name in [
+            "native-runs", "native-database", "blobs", "config", "native-current-run.json",
+            "native-restore-current.json", "native-target-preparation-current.json",
+            "native-legacy-migration-current.json", WORKSPACE_FURNISHING_INITIALIZATION,
+            furnishing_lifetime::NAME,
+        ] {
+            let marker = root.join(name);
+            fs::write(&marker, b"preserve").unwrap();
+            assert_eq!(check_quiet_oak_floor_empty_root(&root).unwrap_err().code,
+                "NATIVE_FRESH_WORKSPACE_REQUIRED");
+            assert_eq!(fs::read(&marker).unwrap(), b"preserve");
+            fs::remove_file(marker).unwrap();
+        }
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
     fn empty_root_check_refuses_existing_data_without_changing_it() {
         let root = std::env::temp_dir().join(format!("exhibitos-selected-empty-{}", Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
@@ -1851,6 +1888,30 @@ impl Session {
     fn workspace_furnishing_start(&self, prior: Option<&Binding>) -> Result<Option<FurnishingStart>> {
         use std::os::unix::fs::MetadataExt;
         let Some(catalog) = self.payload.workspace_furnishing_catalog()? else { return Ok(None); };
+        let quiet_oak_floor = catalog == WorkspaceFurnishingCatalog::QuietOakFloor058;
+        if quiet_oak_floor {
+            if self.normal_oex_selected || self.transition_fence.is_some()
+                || self.payload.normal_oex_selected_input()?
+                || !self.environment.0.get("EXHIBITOS_AUTHORING_MODE").is_some_and(|mode| mode == "personal")
+            {
+                return Err(err("NATIVE_RUNTIME_UNQUALIFIED"));
+            }
+            let root = &self.service.root;
+            if let Some(binding) = prior {
+                let context = self.payload.context();
+                let target = (context.source_commit.as_str(), self.payload.producer_sha256(), context.manifest_sha256.as_str());
+                if binding.phase != Phase::Clean || binding.restore.is_some()
+                    || !matches!(binding.admission_kind, Admission::FreshEmpty | Admission::CleanReopen)
+                    || !binding.matches_catalog_tuple(catalog.version(), target)
+                    || !exists(&root.join("native-database"))?
+                    || exists(&root.join(WORKSPACE_FURNISHING_INITIALIZATION))?
+                {
+                    return Err(err("NATIVE_RUNTIME_UNQUALIFIED"));
+                }
+            } else {
+                check_quiet_oak_floor_empty_root(root)?;
+            }
+        }
         if catalog == WorkspaceFurnishingCatalog::DefaultCatalogue057 {
             let context = self.payload.context();
             let target = (context.source_commit.as_str(), self.payload.producer_sha256(), context.manifest_sha256.as_str());
@@ -1965,7 +2026,7 @@ impl Session {
         // Official 047 provisions the default personal profile through the
         // normal app. Its bound personal record, Session lock and absence of
         // previous runs are required before creating the initialization marker.
-        let fresh_release = (self.payload.fresh_image_release() || self.payload.current_default_catalogue_runtime())
+        let fresh_release = (self.payload.fresh_image_release() || self.payload.current_default_catalogue_runtime() || quiet_oak_floor)
             && current_run(root)?.is_none();
         if (self.fresh_ordinary_furnishing || fresh_release) && !exists(&root.join("native-database"))? {
             if exists(&root.join("blobs"))? || exists(&root.join("config"))? {
@@ -2706,6 +2767,7 @@ const { isDeepStrictEqual } = require('node:util');
                 self.hayes_bootstrap = if self.payload.ordinary_hayes_release()
                     || self.payload.ordinary_fresh_furnishing()
                     || self.payload.current_default_catalogue_runtime()
+                    || self.payload.quiet_oak_floor_runtime()
                     || self.payload.hayes_preopen_terminal()
                     || crate::native_payload::catalog45_carried_restore_payload(&self.payload)
                 {
@@ -3515,7 +3577,8 @@ const { isDeepStrictEqual } = require('node:util');
         };
         let mut private_input = match (&self.local_authority, &owner_setup, self.payload.workspace_import_version(), furnishing) {
             #[cfg(all(feature = "workspace-v5-owner-validation", debug_assertions, target_os = "macos"))]
-            (Some(a), Some(setup), None, Some(start)) if self.payload.current_default_catalogue_runtime() =>
+            (Some(a), Some(setup), None, Some(start))
+                if self.payload.current_default_catalogue_runtime() || self.payload.quiet_oak_floor_runtime() =>
                 Some(setup.current_catalogue_bootstrap(a, generation, start, &self.payload.context().manifest_sha256)?),
             (Some(a), Some(setup), _, Some(start)) => Some(setup.workspace_furnishing_bootstrap(a, generation, start)?),
             (Some(a), Some(setup), Some(version), _) => Some(setup.workspace_import_bootstrap(a, generation, version)?),
@@ -3696,6 +3759,11 @@ const { isDeepStrictEqual } = require('node:util');
         observe_phase: Option<&mut dyn FnMut(Context)>,
     ) -> Result<Context> {
         let services = matches!(mode, StartMode::Services);
+        if self.payload.quiet_oak_floor_runtime()
+            && matches!(mode, StartMode::RestoreStage | StartMode::RestoreActivation(_))
+        {
+            return Err(err("NATIVE_RUNTIME_UNQUALIFIED"));
+        }
         #[cfg(all(feature = "workspace-v5-owner-validation", debug_assertions))]
         if !matches!(self.hayes_bootstrap, HayesBootstrap::Disabled)
             && !(services && matches!(self.hayes_bootstrap, HayesBootstrap::Armed(_)))

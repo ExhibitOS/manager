@@ -219,6 +219,9 @@ impl LifecycleService {
         ports: Ports,
         input: Option<InitialAccountInput>,
     ) -> Result<Context> {
+        if payload.has_quiet_oak_floor_inputs() {
+            return Err(err("NATIVE_RUNTIME_UNQUALIFIED"));
+        }
         let _lock = self.lock()?;
         signed_release::trust::lifecycle_writer::admit(&self.root, &Action::Install)?;
         ports.validate()?;

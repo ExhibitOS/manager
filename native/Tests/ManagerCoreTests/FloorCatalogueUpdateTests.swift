@@ -5,6 +5,13 @@ import XCTest
 
 @MainActor
 final class FloorCatalogueUpdateTests: XCTestCase {
+    func testSealedQuietOakFloorRendererRequiresReadinessAndExactManifest() {
+        let seal = "dd0bc8ebe8ca7bfac36cc8106dc632447e481f5a98479d2829081403ace946"
+        XCTAssertTrue(NativePrivateFloorCatalog.supports(manifestSHA256: seal, ready: true))
+        XCTAssertFalse(NativePrivateFloorCatalog.supports(manifestSHA256: seal, ready: false))
+        XCTAssertFalse(NativePrivateFloorCatalog.supports(manifestSHA256: "0" + String(seal.dropFirst()), ready: true))
+    }
+
     private func connected(_ mode: String, manifest: String? = String(repeating: "f", count: 64)) async throws -> AuthoringAPI {
         FloorUpdateWire.configure(mode)
         let api = try AuthoringAPI(port: 18091, tenantId: FloorUpdateWire.owner, nativeRuntimeManifestSHA256: manifest,
