@@ -141,6 +141,16 @@ def bundle_info(bundle):
     return info
 
 
+
+def require_private_signing_file(bundle, relative):
+    path = bundle / relative
+    entry = path.lstat()
+    require(stat.S_ISREG(entry.st_mode) and path.resolve(strict=True) == path
+            and entry.st_uid == os.geteuid() and entry.st_nlink == 1
+            and entry.st_dev == bundle.stat().st_dev,
+            f"Signing requires a private regular assembly file: {relative}.")
+
+
 def verify_profile(profile, bundle):
     require(profile.is_absolute() and profile.resolve(strict=True) == profile and profile.is_dir(),
             "The signed validation profile path is missing or redirected.")
@@ -627,6 +637,7 @@ def prepare(profile, pins, gui, helper, runtime, legal=None, inventory=None, sce
                 verify_legal_resources(candidate / LEGAL, legal_files)
                 (candidate / LEGAL_INVENTORY).write_bytes(inventory_bytes)
             info_path = candidate / INFO
+            require_private_signing_file(candidate, INFO)
             info = bundle_info(candidate)
             info.update(CFBundleIdentifier=BUNDLE_ID, CFBundleName="ExhibitOS Manager Validation",
                         CFBundleDisplayName="ExhibitOS Manager Validation", ExhibitOSValidationProfile=str(profile),
@@ -637,6 +648,8 @@ def prepare(profile, pins, gui, helper, runtime, legal=None, inventory=None, sce
             verify_bundle_binding(candidate, profile, pins)
             require(sha(candidate / GUI) == pins["unsignedGUI"] and sha(candidate / HELPER) == pins["unsignedHelper"],
                     "Assembled executable hashes differ from the reviewed build.")
+            for relative in (INFO, GUI, HELPER):
+                require_private_signing_file(candidate, relative)
             (candidate / GUI).chmod(0o755)
             output(CODESIGN, "--force", "--sign", CERT, str(candidate / HELPER))
             output(CODESIGN, "--force", "--sign", CERT, str(candidate))

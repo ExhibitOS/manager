@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import plistlib
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -322,7 +323,7 @@ class ManagerValidationGuiTests(unittest.TestCase):
             app, profile, binary, runtime = (root / name for name in ("fixed.app", "profile", "bin", "runtime"))
             profile.mkdir()
             binary.write_bytes(b"build fixture")
-            binary.chmod(0o755)
+            binary.chmod(0o700)
             runtime.mkdir()
             manifest = runtime / "manifest.json"
             manifest.write_text('{"mode":"local-validation","redistributionQualified":false}')
@@ -331,10 +332,17 @@ class ManagerValidationGuiTests(unittest.TestCase):
             external_info = root / "external.plist"
             outside = plistlib.dumps({"kept": True})
             external_info.write_bytes(outside)
+            external_info.chmod(0o600)
+            linked_files = {
+                "plist-hardlink": (launcher.INFO, external_info),
+                "gui-hardlink": (launcher.GUI, binary),
+                "helper-hardlink": (launcher.HELPER, binary),
+            }
             for fault, message in (("runtime", "runtime pins differ"),
                                    ("helper", "helper inventory"),
-                                   ("plist-link", "Info.plist is missing or redirected"),
-                                   ("isolated-binding", "foreign launch binding")):
+                                   ("plist-link", "private regular assembly file"),
+                                   ("isolated-binding", "foreign launch binding"),
+                                   *((fault, "private regular assembly file") for fault in linked_files)):
                 with self.subTest(fault=fault):
                     def assemble(*args):
                         self.assertEqual(args[0], "/usr/bin/python3", "Signing was called for an invalid assembly")
@@ -350,6 +358,10 @@ class ManagerValidationGuiTests(unittest.TestCase):
                         elif fault == "plist-link":
                             info_path.unlink()
                             info_path.symlink_to(external_info)
+                        elif fault in linked_files:
+                            leaf, source = linked_files[fault]
+                            (candidate / leaf).unlink()
+                            os.link(source, candidate / leaf)
                         else:
                             info = plistlib.loads(info_path.read_bytes())
                             info["ExhibitOSIsolatedValidationBinding"] = {"version": 1}
@@ -364,6 +376,9 @@ class ManagerValidationGuiTests(unittest.TestCase):
                         self.assertEqual(run.call_count, 1)
                         self.assertFalse(app.exists())
                         self.assertEqual(external_info.read_bytes(), outside)
+                        self.assertEqual(stat.S_IMODE(external_info.stat().st_mode), 0o600)
+                        self.assertEqual(binary.read_bytes(), b"build fixture")
+                        self.assertEqual(stat.S_IMODE(binary.stat().st_mode), 0o700)
 
     def test_prepare_and_launch_refuse_an_overlapping_profile_before_tools(self):
         with tempfile.TemporaryDirectory() as temp:
