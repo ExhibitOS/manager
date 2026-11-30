@@ -6,7 +6,7 @@ import XCTest
 @MainActor
 final class FloorCatalogueUpdateTests: XCTestCase {
     func testSealedQuietOakFloorRendererRequiresReadinessAndExactManifest() {
-        let seal = "dd0bc8ebe8ca7bfac36cc8106dc632447e481f5a98479d2829081403ace946"
+        let seal = "dd0bc8ebe8ca7bfac36cfcc8106dc632447e481f5a98479d2829081403ace946"
         XCTAssertTrue(NativePrivateFloorCatalog.supports(manifestSHA256: seal, ready: true))
         XCTAssertFalse(NativePrivateFloorCatalog.supports(manifestSHA256: seal, ready: false))
         XCTAssertFalse(NativePrivateFloorCatalog.supports(manifestSHA256: "0" + String(seal.dropFirst()), ready: true))
