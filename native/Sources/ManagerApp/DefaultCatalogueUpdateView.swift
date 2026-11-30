@@ -149,6 +149,7 @@ struct FloorCatalogueUpdateView: View {
     @State private var unconfirmed: ExpectedOutcome?
 
     private struct ExpectedOutcome {
+        let before: FloorCatalogueUpdateState
         let active: String
         let previous: String
         let message: String
@@ -228,11 +229,15 @@ struct FloorCatalogueUpdateView: View {
 
     private func install(_ check: FloorCatalogueUpdateCheck) async {
         guard !unavailable, unconfirmed == nil, tag == check.tag, let update = check.update else { return }
-        let expected = ExpectedOutcome(active: update.manifestSha256, previous: check.active.manifestSha256,
-                                       message: "설치된 바닥재 카탈로그를 확인했습니다.")
-        await mutate("기본 바닥재 설치 중", expected: expected) {
+        await mutate("기본 바닥재 설치 중") {
             let installed = try await model.withFloorCatalogueUpdateAccess(access) { api in
-                try await api.installFloorCatalogueUpdate(check)
+                let before = try await api.floorCatalogueUpdateState()
+                guard before.activeManifestSha256 == check.active.manifestSha256 else {
+                    throw AuthoringFailure("FLOOR_RELEASE_STALE")
+                }
+                unconfirmed = ExpectedOutcome(before: before, active: update.manifestSha256,
+                    previous: check.active.manifestSha256, message: "설치된 바닥재 카탈로그를 확인했습니다.")
+                return try await api.installFloorCatalogueUpdate(check)
             }
             receipt = installed
             return installed.state
@@ -241,34 +246,38 @@ struct FloorCatalogueUpdateView: View {
 
     private func restore() async {
         guard !unavailable, unconfirmed == nil, let state, let previous = state.previousManifestSha256 else { return }
-        let expected = ExpectedOutcome(active: previous, previous: state.activeManifestSha256,
-                                       message: "이전 바닥재 카탈로그를 복원했습니다.")
-        await mutate("이전 바닥재 카탈로그 복원 중", expected: expected) {
+        await mutate("이전 바닥재 카탈로그 복원 중") {
             try await model.withFloorCatalogueUpdateAccess(access) { api in
-                try await api.restoreFloorCatalogueUpdate(state)
+                let before = try await api.floorCatalogueUpdateState()
+                guard before == state else { throw AuthoringFailure("FLOOR_RELEASE_STALE") }
+                unconfirmed = ExpectedOutcome(before: before, active: previous, previous: before.activeManifestSha256,
+                    message: "이전 바닥재 카탈로그를 복원했습니다.")
+                return try await api.restoreFloorCatalogueUpdate(before)
             }
         }
     }
 
-    private func mutate(_ label: String, expected: ExpectedOutcome,
-                        action: () async throws -> FloorCatalogueUpdateState) async {
+    private func mutate(_ label: String, action: () async throws -> FloorCatalogueUpdateState) async {
         activity = label
         check = nil; receipt = nil; state = nil; failure = nil; notice = nil
         defer { activity = nil }
         do {
             state = try await action()
-            notice = expected.message
+            notice = unconfirmed?.message
+            unconfirmed = nil
             await model.reloadPrivateFloorCatalogue(access: access)
         } catch {
             switch (error as? AuthoringFailure)?.code {
             case "DEFAULT_CATALOGUE_STALE", "FLOOR_RELEASE_STALE":
+                unconfirmed = nil
                 failure = "바닥재 카탈로그가 바뀌었습니다. 현재 상태를 다시 확인하세요."
             case "DEFAULT_CATALOGUE_INCOMPATIBLE", "DEFAULT_CATALOGUE_INTEGRITY",
                  "DEFAULT_CATALOGUE_UNTRUSTED", "FLOOR_RELEASE_UNTRUSTED", "FLOOR_RELEASE_UNAVAILABLE":
+                unconfirmed = nil
                 failure = messageForCheck(error)
             default:
-                unconfirmed = expected
-                failure = "변경 결과를 확인하지 못했습니다. 현재 상태를 다시 확인하세요."
+                failure = unconfirmed == nil ? messageForCheck(error)
+                    : "변경 결과를 확인하지 못했습니다. 현재 상태를 다시 확인하세요."
             }
         }
     }
@@ -283,14 +292,18 @@ struct FloorCatalogueUpdateView: View {
                 try await api.floorCatalogueUpdateState()
             }
             if let expected = unconfirmed {
-                guard actual.activeManifestSha256 == expected.active,
-                      actual.previousManifestSha256 == expected.previous else {
+                switch actual.mutationReadback(before: expected.before, expectedActive: expected.active,
+                                               expectedPrevious: expected.previous) {
+                case .applied:
+                    notice = expected.message
+                    await model.reloadPrivateFloorCatalogue(access: access)
+                case .unchanged:
+                    notice = "변경 전 상태와 일치합니다. 계속하려면 업데이트를 다시 확인하세요."
+                case .unresolved:
                     failure = "현재 상태에서 요청한 변경 결과를 확정하지 못했습니다."
                     return
                 }
                 unconfirmed = nil
-                notice = expected.message
-                await model.reloadPrivateFloorCatalogue(access: access)
             }
             if check?.active.manifestSha256 != actual.activeManifestSha256 { check = nil }
             state = actual

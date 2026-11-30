@@ -95,7 +95,7 @@ struct NativeFloorSettingsInspector: View {
                 }.disabled(!ready || !model.canStageRecordedFloor)
                 if let status = model.selectedRecordedFloorStatus { Text(recordingLabel(status)) }
             }
-            if model.privateFloorCatalog != nil {
+            if let catalog = model.privateFloorCatalog {
                 Button(action: model.stagePrivateFloor) {
                     HStack(spacing: 10) {
                         if let image = model.privateFloorImage {
@@ -105,6 +105,9 @@ struct NativeFloorSettingsInspector: View {
                         Text(NativePrivateFloorCatalog.name + " 기본값 입력")
                     }
                 }.disabled(!ready || !model.canStagePrivateFloor)
+                if let release = catalog.activeRelease {
+                    Text("활성 바닥재 카탈로그: \(release.tag)").font(.caption).foregroundStyle(.secondary)
+                }
             } else if model.privateFloorLoadFailed {
                 Button("헤링본 재질 목록 다시 확인") { Task { await model.loadPrivateFloorCatalog() } }
             }
@@ -139,7 +142,7 @@ struct NativeFloorSettingsInspector: View {
             Text("이 바닥의 개별 녹음과 끄기 설정을 해제합니다. 현재 재질에 승인된 녹음이 연결되어 있으면 사용하고, 없으면 발소리가 나지 않습니다.")
         }.task(id: "\(model.viewportAccessID)-\(model.floorRuntimeAvailable)") {
             if ready { await model.loadFloorImages() }
-        }.task(id: "\(model.viewportAccessID)-\(model.privateFloorRuntimeAvailable)") {
+        }.task(id: "\(model.viewportAccessID)-\(model.privateFloorRuntimeAvailable)-\(model.floorCatalogueUpdateAvailable)") {
             if ready { await model.loadPrivateFloorCatalog() }
         }
     }

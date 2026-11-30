@@ -75,19 +75,27 @@ final class FloorCatalogueUpdateTests: XCTestCase {
     }
 
     func testUnconfirmedMutationUsesOwnerReadbackAndRejectsWrongRestorePair() async throws {
-        let api = try await connected("unconfirmed-install")
-        let check = try await api.checkFloorCatalogueUpdate(tag: FloorUpdateWire.tag)
-        do {
-            _ = try await api.installFloorCatalogueUpdate(check)
-            XCTFail("Unconfirmed response")
-        } catch let error as AuthoringFailure {
-            XCTAssertEqual(error.code, "FLOOR_RELEASE_OUTCOME_UNCONFIRMED")
-            XCTAssertEqual(error.status, 409)
+        for committed in [true, false] {
+            let api = try await connected(committed ? "unconfirmed-install" : "unconfirmed-no-commit")
+            let check = try await api.checkFloorCatalogueUpdate(tag: FloorUpdateWire.tag)
+            let before = try await api.floorCatalogueUpdateState()
+            XCTAssertNil(before.previousManifestSha256)
+            do {
+                _ = try await api.installFloorCatalogueUpdate(check)
+                XCTFail("Unconfirmed response")
+            } catch let error as AuthoringFailure {
+                XCTAssertEqual(error.code, "FLOOR_RELEASE_OUTCOME_UNCONFIRMED")
+                XCTAssertEqual(error.status, 409)
+            }
+            let result = try await api.floorCatalogueUpdateState()
+            XCTAssertEqual(result.mutationReadback(before: before, expectedActive: FloorUpdateWire.next,
+                expectedPrevious: FloorUpdateWire.base), committed ? .applied : .unchanged)
+            if committed {
+                XCTAssertEqual(result.mutationReadback(before: before, expectedActive: FloorUpdateWire.next,
+                    expectedPrevious: FloorUpdateWire.plan), .unresolved)
+            }
+            XCTAssertEqual(FloorUpdateWire.calls().map(\.action), ["check", "active", "install", "active"])
         }
-        let result = try await api.floorCatalogueUpdateState()
-        XCTAssertEqual(result.activeManifestSha256, FloorUpdateWire.next)
-        XCTAssertEqual(result.previousManifestSha256, FloorUpdateWire.base)
-        XCTAssertEqual(FloorUpdateWire.calls().map(\.action), ["check", "install", "active"])
 
         let bad = try await connected("wrong-restore")
         let plan = try await bad.checkFloorCatalogueUpdate(tag: FloorUpdateWire.tag)
@@ -97,6 +105,30 @@ final class FloorCatalogueUpdateTests: XCTestCase {
             XCTFail("Mismatched restore result")
         } catch let error as AuthoringFailure { XCTAssertEqual(error.code, "FLOOR_RELEASE_INVALID") }
         XCTAssertEqual(FloorUpdateWire.calls().map(\.action), ["check", "install", "restore"])
+    }
+
+    func testActiveReleaseProjectionKeepsExistingFloorVersionAndClearsOnRestore() async throws {
+        let api = try await connected("runnable")
+        let bundled = try await api.privateFloorCatalog()
+        XCTAssertNil(bundled.activeRelease)
+        let check = try await api.checkFloorCatalogueUpdate(tag: FloorUpdateWire.tag)
+        let installed = try await api.installFloorCatalogueUpdate(check)
+        let selected = try await api.privateFloorCatalog()
+        XCTAssertEqual(selected.previewPath, bundled.previewPath)
+        let provenance = try XCTUnwrap(selected.activeRelease)
+        XCTAssertEqual(provenance.tag, FloorUpdateWire.tag)
+        XCTAssertEqual(provenance.manifestSha256, installed.active.manifestSha256)
+        _ = try await api.restoreFloorCatalogueUpdate(installed.state)
+        let restored = try await api.privateFloorCatalog()
+        XCTAssertEqual(restored, bundled)
+
+        for mode in ["bad-floor-binding", "legacy-spurious-binding"] {
+            let invalid = try await connected(mode)
+            do {
+                _ = try await invalid.privateFloorCatalog()
+                XCTFail("Unnegotiated or mismatched active floor binding")
+            } catch let error as AuthoringFailure { XCTAssertEqual(error.code, "MATERIAL_CATALOG_INVALID") }
+        }
     }
 }
 
@@ -151,8 +183,11 @@ private final class FloorUpdateWire: URLProtocol, @unchecked Sendable {
             var session = ["tenantId": owner, "userId": owner, "role": "admin",
                            "csrfToken": "floor-test-csrf", "expiresAt": "2099-01-01T00:00:00Z"]
             session["quietOakFloorReleaseProfile"] = profile
-            if mode != "legacy" { session["quietOakFloorUpdateProfile"] = profile }
+            if mode != "legacy" && mode != "legacy-spurious-binding" { session["quietOakFloorUpdateProfile"] = profile }
             return (session, 200)
+        }
+        if path == "/api/v1/tenants/\(owner)/studio/materials/private-floor" {
+            return (privateFloor(), 200)
         }
         let action = request.url!.lastPathComponent
         var bytes = request.httpBody ?? Data()
@@ -183,6 +218,7 @@ private final class FloorUpdateWire: URLProtocol, @unchecked Sendable {
             return (["profile": profile, "tag": tag, "active": installed ? candidate : baseline,
                      "update": installed ? (NSNull() as Any) : update], 200)
         case "install":
+            if mode == "unconfirmed-no-commit" { return (["code": "FLOOR_RELEASE_OUTCOME_UNCONFIRMED"], 409) }
             installed = true
             if mode == "unconfirmed-install" { return (["code": "FLOOR_RELEASE_OUTCOME_UNCONFIRMED"], 409) }
             return (["profile": profile, "tag": tag, "active": candidate, "previous": baseline, "downloadedBytes": 17], 200)
@@ -192,5 +228,23 @@ private final class FloorUpdateWire: URLProtocol, @unchecked Sendable {
             return (["profile": profile, "activeManifestSha256": base, "previousManifestSha256": next], 200)
         default: return (["code": "REQUEST_FAILED"], 404)
         }
+    }
+
+    private static func privateFloor() -> [String: Any] {
+        let id = "quiet-oak-herringbone"
+        let preview: [String: Any] = [
+            "url": "/api/v1/tenants/\(owner)/studio/materials/\(id)/1/preview",
+            "mime": "image/png", "bytes": 27_373, "width": 256, "height": 256,
+            "sha256": "4423a1fc11dc52075ae1882d6971c656819630098696b77608b7309d0e53c9a9"
+        ]
+        let defaults: [String: Any] = ["preset": "wood", "texturePack": ["id": id, "version": 1],
+                                      "repeatMeters": [0.9, 0.9], "rotation": 0, "normalScale": 1]
+        var catalog: [String: Any] = ["version": 1, "floor": ["id": id, "version": 1,
+            "name": "차분한 오크 헤링본", "defaults": defaults, "preview": preview]]
+        if installed || mode == "bad-floor-binding" || mode == "legacy-spurious-binding" {
+            catalog["activeRelease"] = ["tag": tag, "bundleVersion": "1.1.0", "manifestSha256": next,
+                "texturePack": ["id": id, "version": mode == "bad-floor-binding" ? 2 : 1]]
+        }
+        return catalog
     }
 }

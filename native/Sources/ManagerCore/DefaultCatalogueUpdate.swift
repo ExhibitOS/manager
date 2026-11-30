@@ -135,7 +135,7 @@ public struct FloorCatalogueUpdateReceipt: Decodable, Sendable {
     func checked(check: FloorCatalogueUpdateCheck, plan: DefaultCatalogueUpdateCheck.Plan) throws -> Self {
         guard profile == FloorCatalogueUpdateCheck.capability, tag == check.tag,
               previous == check.active, active == plan.snapshot,
-              (0...plan.downloadBytes).contains(downloadedBytes) else {
+              downloadedBytes == plan.downloadBytes else {
             throw AuthoringFailure("FLOOR_RELEASE_INVALID")
         }
         return self
@@ -143,6 +143,7 @@ public struct FloorCatalogueUpdateReceipt: Decodable, Sendable {
 }
 
 public struct FloorCatalogueUpdateState: Decodable, Equatable, Sendable {
+    public enum MutationReadback: Equatable, Sendable { case applied, unchanged, unresolved }
     public let profile: String
     public let activeManifestSha256: String
     public let previousManifestSha256: String?
@@ -169,5 +170,10 @@ public struct FloorCatalogueUpdateState: Decodable, Equatable, Sendable {
             throw AuthoringFailure("FLOOR_RELEASE_INVALID")
         }
         return self
+    }
+
+    public func mutationReadback(before: Self, expectedActive: String, expectedPrevious: String) -> MutationReadback {
+        if activeManifestSha256 == expectedActive && previousManifestSha256 == expectedPrevious { return .applied }
+        return self == before ? .unchanged : .unresolved
     }
 }

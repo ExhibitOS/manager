@@ -907,7 +907,7 @@ public actor AuthoringAPI {
     }
     public func privateFloorCatalog() async throws -> NativePrivateFloorCatalog {
         let value: DocumentValue = try await request(studioPrefix + "/materials/private-floor")
-        return try NativePrivateFloorCatalog(value: value, tenantId: tenant)
+        return try NativePrivateFloorCatalog(value: value, tenantId: tenant, admitsActiveRelease: admitsFloorCatalogueUpdate)
     }
     public func connect(_ credentials: LocalAuthoringSession) async throws -> AuthoringSession {
         guard !authenticationBusy, activeRequests == 0 else { throw AuthoringFailure("AUTH_BUSY") }

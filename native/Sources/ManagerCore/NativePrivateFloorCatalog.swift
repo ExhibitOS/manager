@@ -11,6 +11,25 @@ public struct NativePrivateFloorCatalog: Equatable, Sendable {
     static let manifestSHA256 = "9b9d6b1cba4b5722a8710471283e9f693f14883f5da950c4504ca7bbf00efeb7"
 
     public let previewPath: String
+    public let activeRelease: ActiveRelease?
+
+    public struct ActiveRelease: Equatable, Sendable {
+        public let tag: String
+        public let bundleVersion: String
+        public let manifestSha256: String
+
+        fileprivate init(_ value: DocumentValue) throws {
+            guard case .object(let fields) = value,
+                  Set(fields.keys) == ["tag", "bundleVersion", "manifestSha256", "texturePack"],
+                  let tag = fields["tag"]?.string, FloorCatalogueUpdateCheck.acceptsTag(tag),
+                  let version = fields["bundleVersion"]?.string, tag == "floor-v" + version,
+                  let hash = fields["manifestSha256"]?.string, nativeImportDigest(hash),
+                  fields["texturePack"] == NativePrivateFloorCatalog.reference else {
+                throw AuthoringFailure("MATERIAL_CATALOG_INVALID")
+            }
+            self.tag = tag; bundleVersion = version; manifestSha256 = hash
+        }
+    }
     static let previewBytes = 27_373
     static let previewSHA256 = "4423a1fc11dc52075ae1882d6971c656819630098696b77608b7309d0e53c9a9"
 
@@ -34,10 +53,10 @@ public struct NativePrivateFloorCatalog: Equatable, Sendable {
                   "66c6bc51aae3d41bead2dad08b8375178977a8f8c798df6e8cd95cda38f00874"].contains(manifestSHA256 ?? "")
     }
 
-    public init(value: DocumentValue, tenantId: String) throws {
+    public init(value: DocumentValue, tenantId: String, admitsActiveRelease: Bool = false) throws {
         let invalid = AuthoringFailure("MATERIAL_CATALOG_INVALID")
         guard let tenant = UUID(uuidString: tenantId)?.uuidString.lowercased(),
-              case .object(let envelope) = value, Set(envelope.keys) == ["version", "floor"],
+              case .object(let envelope) = value, Set(envelope.keys).subtracting(["activeRelease"]) == ["version", "floor"],
               envelope["version"] == .integer(1), let floor = envelope["floor"],
               case .object(let fields) = floor, Set(fields.keys) == ["id", "version", "name", "defaults", "preview"],
               fields["id"] == .string(Self.id), fields["version"] == .integer(1),
@@ -52,5 +71,11 @@ public struct NativePrivateFloorCatalog: Equatable, Sendable {
         ])
         guard fields["defaults"] == .object(expectedDefaults), fields["preview"] == preview else { throw invalid }
         previewPath = path
+        if let release = envelope["activeRelease"] {
+            guard admitsActiveRelease else { throw invalid }
+            activeRelease = try ActiveRelease(release)
+        } else {
+            activeRelease = nil
+        }
     }
 }
