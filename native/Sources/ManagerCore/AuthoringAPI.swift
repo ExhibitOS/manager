@@ -61,6 +61,7 @@ public struct AuthoringSession: Decodable, Equatable, Sendable {
     public var workspaceMaterialProfile: String? = nil
     public var workspaceFurnishingProfile: String? = nil
     public var defaultCatalogueUpdateProfile: String? = nil
+    public var quietOakFloorUpdateProfile: String? = nil
     public var workspaceFurnishingStoolProfile: String? = nil
     public var workspaceFurnishingRoomVisualProfile: String? = nil
     public var workspaceArtworkFrameProfile: String? = nil
@@ -123,6 +124,10 @@ public struct AuthoringSession: Decodable, Equatable, Sendable {
         defaultCatalogueUpdateProfile == DefaultCatalogueUpdateCheck.capability
             && advertisesWorkspaceCeilingRail && advertisesWorkspacePortalFinish
             && workspacePortalModularFitProfile == WorkspaceFurnishingFitProfile.modularPortal.rawValue
+    }
+
+    public var advertisesFloorCatalogueUpdate: Bool {
+        quietOakFloorUpdateProfile == FloorCatalogueUpdateCheck.capability
     }
 
     public var advertisesWorkspaceRectangularPortalFit: Bool {
@@ -902,7 +907,7 @@ public actor AuthoringAPI {
     }
     public func privateFloorCatalog() async throws -> NativePrivateFloorCatalog {
         let value: DocumentValue = try await request(studioPrefix + "/materials/private-floor")
-        return try NativePrivateFloorCatalog(value: value, tenantId: tenant)
+        return try NativePrivateFloorCatalog(value: value, tenantId: tenant, admitsActiveRelease: admitsFloorCatalogueUpdate)
     }
     public func connect(_ credentials: LocalAuthoringSession) async throws -> AuthoringSession {
         guard !authenticationBusy, activeRequests == 0 else { throw AuthoringFailure("AUTH_BUSY") }
@@ -3754,6 +3759,49 @@ public actor AuthoringAPI {
         let path = try workspaceFurnishingPath("default-catalogue/install")
         let receipt: DefaultCatalogueUpdateReceipt = try await request(path, method: "POST", body: encoded(input), timeout: 180)
         return try receipt.checked(previous: check.active, plan: plan)
+    }
+
+    public var admitsFloorCatalogueUpdate: Bool {
+        nativeSession && !authenticationBusy && nativeRuntimeManifestSHA256.map(nativeImportDigest) == true
+            && session?.advertisesFloorCatalogueUpdate == true
+    }
+
+    private func floorCatalogueUpdatePath(_ action: String) throws -> String {
+        guard admitsFloorCatalogueUpdate else { throw AuthoringFailure("FLOOR_RELEASE_UNAVAILABLE") }
+        return "/api/v1/tenants/\(tenant)/workspace/default-catalogue/floor/" + action
+    }
+
+    public func checkFloorCatalogueUpdate(tag: String) async throws -> FloorCatalogueUpdateCheck {
+        guard FloorCatalogueUpdateCheck.acceptsTag(tag) else { throw AuthoringFailure("FLOOR_RELEASE_INVALID") }
+        let path = try floorCatalogueUpdatePath("check")
+        let result: FloorCatalogueUpdateCheck = try await request(path, method: "POST", body: encoded(["tag": tag]), timeout: 60)
+        return try result.checked(tag: tag)
+    }
+
+    public func installFloorCatalogueUpdate(_ check: FloorCatalogueUpdateCheck) async throws -> FloorCatalogueUpdateReceipt {
+        let path = try floorCatalogueUpdatePath("install")
+        guard let plan = try check.checked(tag: check.tag).update else { throw AuthoringFailure("FLOOR_RELEASE_UNAVAILABLE") }
+        let pins = ["tag": check.tag, "activeManifestSha256": check.active.manifestSha256,
+                    "candidateManifestSha256": plan.manifestSha256, "planSha256": plan.planSha256]
+        let result: FloorCatalogueUpdateReceipt = try await request(path, method: "POST", body: encoded(pins), timeout: 180)
+        return try result.checked(check: check, plan: plan)
+    }
+
+    public func floorCatalogueUpdateState() async throws -> FloorCatalogueUpdateState {
+        let state: FloorCatalogueUpdateState = try await request(floorCatalogueUpdatePath("active"))
+        return try state.checked()
+    }
+
+    public func restoreFloorCatalogueUpdate(_ state: FloorCatalogueUpdateState) async throws -> FloorCatalogueUpdateState {
+        let path = try floorCatalogueUpdatePath("restore")
+        guard let previous = try state.checked().previousManifestSha256 else { throw AuthoringFailure("FLOOR_RELEASE_UNAVAILABLE") }
+        let pins = ["activeManifestSha256": state.activeManifestSha256, "previousManifestSha256": previous]
+        let restored: FloorCatalogueUpdateState = try await request(path, method: "POST", body: encoded(pins), timeout: 180)
+        guard try restored.checked().activeManifestSha256 == previous,
+              restored.previousManifestSha256 == state.activeManifestSha256 else {
+            throw AuthoringFailure("FLOOR_RELEASE_INVALID")
+        }
+        return restored
     }
 
     public func workspaceFurnishings(cursor: String? = nil) async throws -> AuthoringPage<WorkspaceFurnishingSummary> {

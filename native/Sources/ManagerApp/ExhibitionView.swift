@@ -1794,6 +1794,7 @@ final class ExhibitionModel: ObservableObject {
         boundedPlacementCapability = nil; boundedPlacementPolicy = nil; boundedPlacementBaseline = nil
         boundedPlacementSession = nil; boundedPlacementAccess = nil; boundedPlacementToken = nil; boundedPlacementEpoch = nil; boundedProfileKnown = nil
         sceneSnapshotConnectionGeneration = UUID()
+        let floorReleaseCapabilityChanged = self.session?.advertisesFloorCatalogueUpdate != session.advertisesFloorCatalogueUpdate
         self.api = api; self.session = session
         self.selectedBoundedPolicy = selectedBoundedPolicy
         self.ordinaryBoundedRuntime = ordinaryBoundedRuntime && !selectedBoundedPolicy
@@ -1810,8 +1811,8 @@ final class ExhibitionModel: ObservableObject {
         floorPreviewAccessID = nil; floorPreviewContext = nil; floorPreviewHostEpoch = nil
         if accessChanged {
             floorImages = [:]; floorImageAttempts = []
-            clearPrivateFloorCatalog()
         }
+        if accessChanged || floorReleaseCapabilityChanged { clearPrivateFloorCatalog() }
         self.read = read; self.write = write
         self.readThumbnailCheckpoint = readThumbnailCheckpoint; self.writeThumbnailCheckpoint = writeThumbnailCheckpoint
         viewingPlanPreview = nil; viewingPlanPreviewAccessID = nil; viewingPlanPreviewContext = nil; viewingPlanPreviewHostEpoch = nil; viewingPlanPreviewSequence = nil
@@ -2309,6 +2310,24 @@ final class ExhibitionModel: ObservableObject {
     var defaultCatalogueUpdateAvailable: Bool {
         workspaceFurnishingIntakeAvailable && api?.currentDefaultCatalogueRuntimeQualified == true
             && session?.advertisesCurrentDefaultCatalogueUpdate == true
+    }
+
+    var floorCatalogueUpdateAvailable: Bool {
+        viewportCredentials != nil && !selectedBoundedPolicy && session?.advertisesFloorCatalogueUpdate == true
+    }
+
+    var privateFloorCatalogueAvailable: Bool { privateFloorRuntimeAvailable || floorCatalogueUpdateAvailable }
+
+    func withFloorCatalogueUpdateAccess<T>(_ access: UUID, _ body: (AuthoringAPI) async throws -> T) async throws -> T {
+        guard floorCatalogueUpdateAvailable, access == viewportAccessID, !busy, !entrancePreviewActive,
+              !placingArtwork, !architectureApplying, !pending, let api else {
+            throw AuthoringFailure("FLOOR_RELEASE_UNAVAILABLE")
+        }
+        workViewport = .blocked
+        defer { workViewport = nil }
+        let result = try await body(api)
+        guard access == viewportAccessID else { throw AuthoringFailure("ACCOUNT_CHANGED") }
+        return result
     }
 
     func withWorkspaceFurnishingAccess<T>(_ access: UUID, _ body: (AuthoringAPI) async throws -> T) async throws -> T {
@@ -3066,8 +3085,13 @@ final class ExhibitionModel: ObservableObject {
         privateFloorImage = nil
         privateFloorLoadFailed = false
     }
+    func reloadPrivateFloorCatalogue(access: UUID) async {
+        guard viewportAccessID == access else { return }
+        clearPrivateFloorCatalog()
+        await loadPrivateFloorCatalog()
+    }
     func loadPrivateFloorCatalog() async {
-        guard privateFloorRuntimeAvailable, privateFloorCatalog == nil, privateFloorRequestID == nil, let api else { return }
+        guard privateFloorCatalogueAvailable, privateFloorCatalog == nil, privateFloorRequestID == nil, let api else { return }
         let requestID = UUID()
         let access = viewportAccessID
         privateFloorRequestID = requestID
@@ -3076,12 +3100,12 @@ final class ExhibitionModel: ObservableObject {
         do {
             let catalog = try await api.privateFloorCatalog()
             try Task.checkCancellation()
-            guard access == viewportAccessID, privateFloorRequestID == requestID, privateFloorRuntimeAvailable else { return }
+            guard access == viewportAccessID, privateFloorRequestID == requestID, privateFloorCatalogueAvailable else { return }
             privateFloorCatalog = catalog
             // A missing thumbnail never blocks a named material choice.
             let bytes = try await api.privateFloorPreview(catalog)
             try Task.checkCancellation()
-            guard access == viewportAccessID, privateFloorRequestID == requestID, privateFloorRuntimeAvailable,
+            guard access == viewportAccessID, privateFloorRequestID == requestID, privateFloorCatalogueAvailable,
                   let source = CGImageSourceCreateWithData(bytes as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
                   let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true,
                     kCGImageSourceThumbnailMaxPixelSize: 128, kCGImageSourceShouldCacheImmediately: true] as CFDictionary) else { return }

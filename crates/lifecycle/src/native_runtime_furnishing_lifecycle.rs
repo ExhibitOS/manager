@@ -193,6 +193,9 @@ impl Binding {
         let current_catalogue = self.catalog == 57 && self.restore.is_none()
             && matches!(self.admission_kind, Admission::FreshEmpty | Admission::CleanReopen)
             && crate::native_payload::current_default_catalogue_host_matches(tuple);
+        let quiet_oak_floor = self.catalog == 58 && self.restore.is_none()
+            && matches!(self.admission_kind, Admission::FreshEmpty | Admission::CleanReopen)
+            && crate::native_payload::quiet_oak_floor_host_matches(tuple);
         let current_rail = self.catalog == 53 && self.restore.is_none()
             && self.admission_kind == Admission::CleanReopen
             && crate::native_payload::current_rail_host_matches(tuple);
@@ -219,7 +222,7 @@ impl Binding {
         };
         if self.version != 1
             || (private_codec.is_some() && !private_exb)
-            || !(matches!(self.catalog, 37..=41) || private_hayes_bootstrap || retained_restore || carried_restore || thumbnail || gpu || current_thumbnail || ordinary_combined || combined_thumbnail || private_exb || current_rail || current_catalogue
+            || !(matches!(self.catalog, 37..=41) || private_hayes_bootstrap || retained_restore || carried_restore || thumbnail || gpu || current_thumbnail || ordinary_combined || combined_thumbnail || private_exb || current_rail || current_catalogue || quiet_oak_floor
                 || (self.catalog == 44 && self.restore.is_none()
                     && matches!(self.admission_kind, Admission::CleanReopen | Admission::CatalogUpgrade040To044)
                     && crate::native_payload::ordinary_hayes_release_host_matches(tuple))
@@ -769,6 +772,42 @@ mod tests {
             restore: None,
             interrupted_claim_generations: Vec::new(),
         }
+    }
+
+    #[cfg(all(feature = "workspace-v5-owner-validation", debug_assertions, target_os = "macos"))]
+    #[test]
+    fn quiet_oak_floor_binding_accepts_only_same_owner_clean_reopen() {
+        let (source, producer, manifest) = crate::native_payload::QUIET_OAK_FLOOR_RUNTIME;
+        let mut prior = binding(GENERATION);
+        prior.catalog = 58;
+        prior.source_commit = source.into();
+        prior.producer_sha256 = producer.into();
+        prior.payload_manifest_sha256 = manifest.into();
+        prior.check().unwrap();
+        let mut next = prior.clone();
+        next.generation = NEXT.into();
+        assert!(next.consume(&prior).is_err());
+        prior.phase = Phase::Clean;
+        let mut moved = next.clone();
+        moved.physical.lock_inode += 1;
+        assert!(moved.consume(&prior).is_err());
+        let mut occupied = prior.clone();
+        let (source, producer, manifest) = crate::native_payload::SIGNED_PASSIVE_STOCK_CATALOGUE_RUNTIME;
+        occupied.catalog = 57;
+        occupied.source_commit = source.into();
+        occupied.producer_sha256 = producer.into();
+        occupied.payload_manifest_sha256 = manifest.into();
+        occupied.check().unwrap();
+        assert!(next.consume(&occupied).is_err());
+        for admission in [Admission::InterruptedReopen, Admission::VerifiedRestore] {
+            let mut disallowed = prior.clone();
+            disallowed.admission_kind = admission;
+            disallowed.previous_generation = Some(LATER.into());
+            assert!(next.consume(&disallowed).is_err());
+        }
+        next.consume(&prior).unwrap();
+        assert_eq!(next.admission_kind, Admission::CleanReopen);
+        assert_eq!(next.previous_generation.as_deref(), Some(GENERATION));
     }
 
     #[test]

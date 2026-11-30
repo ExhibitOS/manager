@@ -4,7 +4,7 @@ use super::*;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
-const NAME: &str = "native-workspace-furnishing-writers.lock";
+pub(super) const NAME: &str = "native-workspace-furnishing-writers.lock";
 pub(super) const FD_MIN: i32 = 10;
 pub(super) const FD_MAX: i32 = 1023;
 

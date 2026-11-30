@@ -269,6 +269,11 @@ impl LifecycleService {
     }
     fn prepare_native_personal_impl(&self, payload: &Payload, ports: Ports) -> Result<Context> {
         signed_release::trust::lifecycle_writer::admit(&self.root, &Action::Install)?;
+        let quiet_oak_floor = payload.has_quiet_oak_floor_inputs();
+        if quiet_oak_floor {
+            let catalog = payload.workspace_furnishing_catalog()?.ok_or_else(|| err("NATIVE_RUNTIME_UNQUALIFIED"))?;
+            payload.workspace_furnishing_ledger(catalog)?;
+        }
         if [ports.web, ports.api, ports.database]
             .iter()
             .any(|p| *p < 1024)
@@ -283,6 +288,9 @@ impl LifecycleService {
             return Err(err("NATIVE_PERSONAL_OWNER_MISMATCH"));
         }
         if !self.has_native_personal()? {
+            if quiet_oak_floor {
+                crate::native_runtime::check_quiet_oak_floor_empty_root(&self.root)?;
+            }
             for name in [
                 "native-installation.json",
                 "installed.json",

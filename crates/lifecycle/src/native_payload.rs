@@ -1235,6 +1235,34 @@ const CURRENT_DEFAULT_CATALOGUE_METADATA: &str = "platform/apps/api/trust/defaul
 // The helper validates its ordered name|sha256 lines. The Server marker
 // separately binds the compact JSON representation of the same rows.
 const CURRENT_DEFAULT_CATALOGUE_LINE_LEDGER_SHA256: &str = "e7981de4097237f7c6a6aa17d0b1b7b4c43008b9e9c6db8ac39b3d925437fc37";
+const QUIET_OAK_FLOOR_MARKER: (&str, u64, &str) = (
+    "platform/scripts/native-quiet-oak-floor-update-v1.json", 522,
+    "c93f4ccc7ac45cbdbac09c4d56c3a6d1fa76a1d2f315f5b4b3db887ea574789f",
+);
+const QUIET_OAK_FLOOR_DIRECTORY: &str = "platform/database/native-quiet-oak-floor/";
+const QUIET_OAK_FLOOR_SCHEMA: (&str, u64, &str) = (
+    "platform/database/native-quiet-oak-floor/058_quiet_oak_floor.sql", 1034,
+    "67fe3357a774869b82620aa36c5a16f639ca3995c1684f9fdb0967da5878da0b",
+);
+// The sealed Server ledger is e703083f… in compact JSON and 5153b6fd… as the
+// ordered name|sha256 lines returned by PostgreSQL.
+const QUIET_OAK_FLOOR_LINE_LEDGER_SHA256: &str = "5153b6fdbc262846a63511f8e996bc05e4761b25da799286cf2292bcc97d4095";
+#[cfg(all(feature = "workspace-v5-owner-validation", debug_assertions, target_os = "macos"))]
+pub(crate) const QUIET_OAK_FLOOR_RUNTIME: RuntimeTuple = (
+    "360935fca7f93128d03dfe42d29040b1f6b74819",
+    "c93828d6410117b9a3ffa40c2dc9a72d47742ce5b60c4ba1f951d439b22e459c",
+    "56747f549411e4337df0fa379a8d25912952aa84f1b004addf523899dca1df68",
+);
+
+pub(crate) fn quiet_oak_floor_host_matches(tuple: (&str, &str, &str)) -> bool {
+    #[cfg(all(feature = "workspace-v5-owner-validation", debug_assertions, target_os = "macos"))]
+    return tuple == QUIET_OAK_FLOOR_RUNTIME;
+    #[cfg(not(all(feature = "workspace-v5-owner-validation", debug_assertions, target_os = "macos")))]
+    {
+        let _ = tuple;
+        false
+    }
+}
 
 #[cfg(all(feature = "workspace-v5-owner-validation", debug_assertions, target_os = "macos"))]
 const CURRENT_DEFAULT_CATALOGUE_PAIR: (RuntimeTuple, (u64, &str)) = (
@@ -2704,6 +2732,7 @@ pub(crate) enum WorkspaceFurnishingCatalog {
     CombinedThumbnails052,
     CurrentRail053,
     DefaultCatalogue057,
+    QuietOakFloor058,
 }
 
 impl WorkspaceFurnishingCatalog {
@@ -2728,6 +2757,7 @@ impl WorkspaceFurnishingCatalog {
             Self::CombinedThumbnails052 => 52,
             Self::CurrentRail053 => 53,
             Self::DefaultCatalogue057 => 57,
+            Self::QuietOakFloor058 => 58,
         }
     }
 
@@ -2737,7 +2767,7 @@ impl WorkspaceFurnishingCatalog {
             | Self::HayesDisposition043 | Self::HayesRelease044 | Self::RequiredModelPreparation045
             | Self::LargeModelPreparation046 | Self::FreshImagePreparation047 | Self::InfoStandPreparation048
             | Self::GpuModelPreparation049 | Self::FurnishingThumbnail050 | Self::CurrentImageThumbnail051
-            | Self::CombinedThumbnails052 | Self::CurrentRail053 | Self::DefaultCatalogue057)
+            | Self::CombinedThumbnails052 | Self::CurrentRail053 | Self::DefaultCatalogue057 | Self::QuietOakFloor058)
     }
 }
 
@@ -3161,6 +3191,52 @@ pub(crate) mod normal_oex_release_declaration_tests {
         let mut payload = combined_thumbnail_payload(COMBINED_THUMBNAIL_TARGET);
         payload.manifest.files.push(furnishing_ledger_file(CURRENT_DEFAULT_CATALOGUE_MARKER.0.into()));
         assert_eq!(payload.workspace_furnishing_catalog().unwrap_err().code, "NATIVE_RUNTIME_UNQUALIFIED");
+    }
+
+    #[test]
+    fn quiet_oak_floor_files_cannot_reclassify_another_payload() {
+        assert!(!quiet_oak_floor_host_matches((
+            "5a974f1dd6227f7e157ebc61e7e32696dea4367b",
+            "c93828d6410117b9a3ffa40c2dc9a72d47742ce5b60c4ba1f951d439b22e459c",
+            "dd0bc8ebe8ca7bfac36cfcc8106dc632447e481f5a98479d2829081403ace946",
+        )));
+        for path in [QUIET_OAK_FLOOR_MARKER.0, QUIET_OAK_FLOOR_SCHEMA.0] {
+            let mut payload = combined_thumbnail_payload(COMBINED_THUMBNAIL_TARGET);
+            payload.manifest.files.push(furnishing_ledger_file(path.into()));
+            assert_eq!(payload.workspace_furnishing_catalog().unwrap_err().code, "NATIVE_RUNTIME_UNQUALIFIED");
+        }
+    }
+
+    #[cfg(all(feature = "workspace-v5-owner-validation", debug_assertions, target_os = "macos"))]
+    #[test]
+    #[ignore = "requires the reviewed sealed Quiet Oak 058 payload"]
+    fn quiet_oak_floor_seal_and_49_row_ledger() {
+        let root = std::env::var_os("EXHIBITOS_TEST_QUIET_OAK_FLOOR_058").unwrap();
+        let mut payload = Payload::open(Path::new(&root)).unwrap();
+        let catalog = WorkspaceFurnishingCatalog::QuietOakFloor058;
+        assert_eq!(payload.workspace_furnishing_catalog().unwrap(), Some(catalog));
+        assert!(!payload.normal_oex_selected_input().unwrap());
+        assert!(!payload.current_default_catalogue_runtime());
+        assert!(!saved_workspace_transition_target(QUIET_OAK_FLOOR_RUNTIME.2));
+        assert!(!crate::installations::native_static_export::saved_head_runtime_allowed(QUIET_OAK_FLOOR_RUNTIME.2));
+        let ledger = payload.workspace_furnishing_ledger(catalog).unwrap();
+        assert_eq!(ledger.lines().count(), 49);
+        assert!(payload.workspace_furnishing_ledger(WorkspaceFurnishingCatalog::DefaultCatalogue057).is_err());
+
+        payload.workspace_v5_validation = true;
+        assert!(payload.workspace_furnishing_catalog().is_err());
+        payload.workspace_v5_validation = false;
+        payload.workspace_import = Some((WorkspaceImport::V7, true));
+        assert!(payload.workspace_furnishing_catalog().is_err());
+        payload.workspace_import = None;
+        let marker = payload.manifest.files.iter_mut().find(|file| file.path == QUIET_OAK_FLOOR_MARKER.0).unwrap();
+        let sha = marker.sha256.replace("0".repeat(64));
+        assert!(payload.workspace_furnishing_catalog().is_err());
+        payload.manifest.files.iter_mut().find(|file| file.path == QUIET_OAK_FLOOR_MARKER.0).unwrap().sha256 = sha;
+        payload.manifest.files.iter_mut().find(|file| file.path.ends_with("/057_default_catalogue.sql")).unwrap()
+            .sha256 = Some("0".repeat(64));
+        assert!(payload.workspace_furnishing_catalog().is_err());
+        assert!(payload.workspace_furnishing_ledger(catalog).is_err());
     }
 
     #[cfg(all(feature = "workspace-v5-owner-validation", debug_assertions, target_os = "macos"))]
@@ -7630,6 +7706,19 @@ impl Payload {
         ))
     }
 
+    pub(crate) fn quiet_oak_floor_runtime(&self) -> bool {
+        self.manifest.mode == "local-validation"
+            && !self.manifest.official_signed && !self.manifest.redistribution_qualified
+            && quiet_oak_floor_host_matches((
+                &self.manifest.source_commit, self.producer_sha256(), &self.manifest_sha256,
+            ))
+    }
+
+    pub(crate) fn has_quiet_oak_floor_inputs(&self) -> bool {
+        self.manifest.files.iter().any(|file| file.path == QUIET_OAK_FLOOR_MARKER.0
+            || file.path.starts_with(QUIET_OAK_FLOOR_DIRECTORY))
+    }
+
     pub(crate) fn catalog057_stock_publication_reopen_only(&self) -> bool {
         #[cfg(all(feature = "workspace-v5-owner-validation", debug_assertions, target_os = "macos"))]
         return self.manifest_sha256 == CATALOG057_STOCK_PUBLICATION_RUNTIME.2;
@@ -7902,6 +7991,21 @@ impl Payload {
     }
 
     pub(crate) fn workspace_furnishing_catalog(&self) -> Result<Option<WorkspaceFurnishingCatalog>> {
+        if self.quiet_oak_floor_runtime() {
+            let inputs_match = [QUIET_OAK_FLOOR_MARKER, QUIET_OAK_FLOOR_SCHEMA].into_iter()
+                .all(|(path, bytes, hash)| self.manifest.files.iter().any(|file|
+                    file.path == path && file.link.is_none() && file.executable == Some(false)
+                    && file.bytes == Some(bytes) && file.sha256.as_deref() == Some(hash)));
+            if self.workspace_v5_validation || self.workspace_import.is_some()
+                || !inputs_match || !self.current_default_catalogue_inputs_match()
+            {
+                return Err(err("NATIVE_RUNTIME_UNQUALIFIED"));
+            }
+            return Ok(Some(WorkspaceFurnishingCatalog::QuietOakFloor058));
+        }
+        if self.has_quiet_oak_floor_inputs() {
+            return Err(err("NATIVE_RUNTIME_UNQUALIFIED"));
+        }
         if self.current_default_catalogue_runtime() {
             if self.workspace_v5_validation || self.workspace_import.is_some() || !self.current_default_catalogue_inputs_match() {
                 return Err(err("NATIVE_RUNTIME_UNQUALIFIED"));
@@ -8504,24 +8608,35 @@ impl Payload {
                 55
             } else if directory == "native-default-catalogue" {
                 let (path, bytes, hash) = CURRENT_DEFAULT_CATALOGUE_SCHEMA;
-                if catalog != WorkspaceFurnishingCatalog::DefaultCatalogue057 || !self.current_default_catalogue_runtime()
+                if !((catalog == WorkspaceFurnishingCatalog::DefaultCatalogue057 && self.current_default_catalogue_runtime())
+                    || (catalog == WorkspaceFurnishingCatalog::QuietOakFloor058 && self.quiet_oak_floor_runtime()))
                     || file.path != path || file.link.is_some() || file.executable != Some(false)
                     || file.bytes != Some(bytes) || file.sha256.as_deref() != Some(hash)
                 {
                     return Err(invalid());
                 }
                 57
+            } else if directory == "native-quiet-oak-floor" {
+                let (path, bytes, hash) = QUIET_OAK_FLOOR_SCHEMA;
+                if catalog != WorkspaceFurnishingCatalog::QuietOakFloor058 || !self.quiet_oak_floor_runtime()
+                    || file.path != path || file.bytes != Some(bytes) || file.sha256.as_deref() != Some(hash)
+                {
+                    return Err(invalid());
+                }
+                58
             } else if file.path.starts_with(CURRENT_IMAGE_THUMBNAIL_DIRECTORY) {
                 let (path, bytes, hash) = CURRENT_IMAGE_THUMBNAIL_SCHEMA;
                 if !matches!(catalog, WorkspaceFurnishingCatalog::CurrentImageThumbnail051 | WorkspaceFurnishingCatalog::CombinedThumbnails052
-                    | WorkspaceFurnishingCatalog::CurrentRail053 | WorkspaceFurnishingCatalog::DefaultCatalogue057)
+                    | WorkspaceFurnishingCatalog::CurrentRail053 | WorkspaceFurnishingCatalog::DefaultCatalogue057
+                    | WorkspaceFurnishingCatalog::QuietOakFloor058)
                     || file.path != path || file.bytes != Some(bytes) || file.sha256.as_deref() != Some(hash)
                 { return Err(invalid()); }
                 51
             } else if file.path.starts_with(FURNISHING_THUMBNAIL_DIRECTORY) {
                 let (path, bytes, hash) = FURNISHING_THUMBNAIL_SCHEMA;
                 if !matches!(catalog, WorkspaceFurnishingCatalog::FurnishingThumbnail050 | WorkspaceFurnishingCatalog::CombinedThumbnails052
-                    | WorkspaceFurnishingCatalog::CurrentRail053 | WorkspaceFurnishingCatalog::DefaultCatalogue057)
+                    | WorkspaceFurnishingCatalog::CurrentRail053 | WorkspaceFurnishingCatalog::DefaultCatalogue057
+                    | WorkspaceFurnishingCatalog::QuietOakFloor058)
                     || file.path != path || file.bytes != Some(bytes) || file.sha256.as_deref() != Some(hash)
                 { return Err(invalid()); }
                 50
@@ -8559,6 +8674,7 @@ impl Payload {
             WorkspaceFurnishingCatalog::CombinedThumbnails052 if bench_basecolor || self.hayes_preopen_terminal() => 48,
             WorkspaceFurnishingCatalog::CombinedThumbnails052 => 47,
             WorkspaceFurnishingCatalog::CurrentRail053 | WorkspaceFurnishingCatalog::DefaultCatalogue057 => 48,
+            WorkspaceFurnishingCatalog::QuietOakFloor058 => 49,
             WorkspaceFurnishingCatalog::FreshImagePreparation047 | WorkspaceFurnishingCatalog::InfoStandPreparation048
                 | WorkspaceFurnishingCatalog::GpuModelPreparation049 | WorkspaceFurnishingCatalog::FurnishingThumbnail050
                 | WorkspaceFurnishingCatalog::CurrentImageThumbnail051 => 46,
@@ -8570,6 +8686,14 @@ impl Payload {
             && digest(ledger.as_bytes()) != CURRENT_DEFAULT_CATALOGUE_LINE_LEDGER_SHA256
         {
             return Err(invalid());
+        }
+        if catalog == WorkspaceFurnishingCatalog::QuietOakFloor058 {
+            let (parent, _) = ledger.rsplit_once('\n').ok_or_else(invalid)?;
+            if digest(parent.as_bytes()) != CURRENT_DEFAULT_CATALOGUE_LINE_LEDGER_SHA256
+                || digest(ledger.as_bytes()) != QUIET_OAK_FLOOR_LINE_LEDGER_SHA256
+            {
+                return Err(invalid());
+            }
         }
         Ok(ledger)
     }
