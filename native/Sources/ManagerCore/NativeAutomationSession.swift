@@ -2354,6 +2354,122 @@ public actor NativeAutomationSession {
         let result: DocumentValue
         switch operation {
         case "first-architecture-create":
+            result = try await executeArchitectureAndDiscovery(operation, request: request, id: id,
+                context: context, api: api, current: current, fields: fields,
+                independentFirstArchitecture: independentFirstArchitecture)
+        case let name where Self.privateHostOperations.contains(name):
+            result = try await executePrivateHost(name, request: request, id: id, context: context, api: api, current: current)
+        case "exhibition-new", "architecture-apply", "required-model-original-discover",
+             "required-model-original-status", "required-model-original-approve",
+             "finished-hayes-original-discover", "finished-hayes-original-status",
+             "finished-hayes-original-approve":
+            result = try await executeArchitectureAndDiscovery(operation, request: request, id: id,
+                context: context, api: api, current: current, fields: fields,
+                independentFirstArchitecture: independentFirstArchitecture)
+        case "viewer-budget-inspect", "viewer-budget-prepare", "viewer-budget-apply", "viewer-budget-cancel",
+             "pedestal-prepare", "light-prepare", "fixture-prepare", "light-attachment-prepare",
+             "light-object-prepare", "pedestal-apply", "light-apply", "pedestal-cancel", "light-cancel",
+             "fixture-apply", "fixture-cancel", "light-attachment-apply", "light-attachment-cancel",
+             "light-object-apply", "light-object-cancel":
+            result = try await executeViewerBudgetAndLighting(operation, request: request, id: id,
+                context: context, api: api, current: current)
+        case "thumbnail-prepare", "thumbnail-status", "thumbnail-select", "read", "artwork-finish-reviewed",
+             "workspace-frame-lineage-status", "workspace-frame-lineage-prepare", "artwork-prepare-reviewed",
+             "artwork-replace-reviewed":
+            result = try await executeThumbnailAndReviewedArtwork(operation, request: request, id: id,
+                context: context, api: api, current: current)
+        case "workspace-material-intake-create", "workspace-material-intake-status",
+             "workspace-material-intake-upload", "workspace-material-intake-complete",
+             "workspace-material-intake-cancel", "workspace-material-intake-retry",
+             "workspace-material-preview", "workspace-material-list", "workspace-material-read",
+             "workspace-furnishing-intake-create", "workspace-furnishing-intake-list",
+             "workspace-furnishing-intake-status", "workspace-furnishing-intake-upload",
+             "workspace-furnishing-intake-complete", "workspace-furnishing-intake-cancel",
+             "workspace-furnishing-intake-retry", "workspace-furnishing-list", "workspace-furnishing-read",
+             "workspace-furnishing-model-check", "workspace-furnishing-thumbnail-prepare",
+             "workspace-furnishing-thumbnail-candidates", "workspace-furnishing-thumbnail-candidate",
+             "workspace-furnishing-thumbnail-image", "workspace-furnishing-thumbnail-selection",
+             "workspace-furnishing-thumbnail-select", "workspace-furnishing-thumbnail-selected-image",
+             "workspace-furnishing-thumbnail-render", "workspace-door-pair-create",
+             "workspace-ceiling-rail-insert", "workspace-ceiling-rail-check", "workspace-ceiling-rail-replace",
+             "workspace-furnishing-place", "workspace-info-stand-check", "workspace-info-stand-replace",
+             "workspace-bench-visual-check", "workspace-bench-visual-replace",
+             "workspace-bench-model-forward-check", "workspace-bench-model-forward-set",
+             "workspace-bench-seat-attach", "workspace-default-seat-reconcile",
+             "furnishing-walking-collision-evaluate", "furnishing-walking-collision-set":
+            result = try await executeWorkspaceFurnishings(operation, request: request, id: id,
+                context: context, api: api, current: current, fields: fields)
+        case "workspace-frame-image-fit-prepare", "workspace-frame-image-fit-apply",
+             "workspace-frame-image-fit-cancel", "procedural-frame-set", "procedural-frame-clear-prepare",
+             "procedural-frame-clear-apply", "procedural-frame-clear-cancel", "workspace-frame-attach",
+             "workspace-frame-detach", "workspace-portal-prepare", "workspace-portal-apply",
+             "workspace-portal-cancel", "workspace-portal-attach", "workspace-portal-detach":
+            result = try await executeFramesAndPortals(operation, request: request, id: id, context: context,
+                api: api, current: current)
+        case "workspace-material-floor-apply", "workspace-material-wall-apply", "load-copy", "import-oex9",
+             "import-oex10", "import-oex12":
+            result = try await executeWorkspaceTransferAndSurfaces(operation, request: request, id: id,
+                context: context, api: api, current: current, fields: fields)
+        case NativeReciprocalDoorEdit.automationPrepare:
+            let edit = try NativeReciprocalDoorEdit.automationCommand(request["command"])
+            guard let etag = current.etag, request["command"]["etag"] == .string(etag) else {
+                throw BridgeFailure("EXHIBITION_COMPARISON_STALE")
+            }
+            let draft = try await api.prepareReciprocalDoorEdit(edit, in: current)
+            let (_, _, latest) = try await checked(request)
+            guard try value(latest) == value(current) else { throw BridgeFailure("NATIVE_DOCUMENT_STATE_CHANGED") }
+            try Task.checkCancellation()
+            guard let draft else { return .object(["changed": .bool(false), "proposalId": .null]) }
+            reciprocalDoorProposals[id] = (edit, draft.candidate, current.revision, etag)
+            result = .object(["changed": .bool(true), "proposalId": .string(id), "candidate": draft.candidate])
+        case NativeReciprocalDoorEdit.automationApply, NativeReciprocalDoorEdit.automationCancel,
+             "room-audio-intake", "room-audio-status", "room-audio-approve", "placement-voice-apply",
+             "room-audio-apply", "placed-exit-door-depth-apply", "placed-exit-door-apply",
+             "room-base-light-legacy-carry", "floor-recorded-default-apply", "floor-appearance-apply",
+             "surface-texture-prepare", "surface-texture-apply":
+            result = try await executeWorkspaceTransferAndSurfaces(operation, request: request, id: id,
+                context: context, api: api, current: current, fields: fields)
+        case let name where Self.currentImageThumbnailOperations.contains(name):
+            result = try await executeCurrentImageThumbnail(name, request: request, id: id, api: api, current: current)
+        case "catalog-read", "artist-create", "artwork-create", "hayes-original-queue",
+             "hayes-original-prepare", "hayes-original-release", "hayes-finish-intake",
+             "hayes-finished-release", "hayes-approve-finished":
+            result = try await executeCatalogueAndHayes(operation, request: request, id: id, context: context,
+                api: api, current: current)
+        case "gpu-model-prepare", "gpu-model-status", "gpu-model-cancel", "gpu-model-retry", "gpu-model-review",
+             "gpu-model-selection", "gpu-model-clear-cancelled", "gpu-model-clear-selected",
+             "compact-model-prepare", "compact-model-status", "compact-model-retry", "compact-model-cancel",
+             "compact-model-approve", "compact-model-refresh-placement", "import-glb", "import-image",
+             "artwork-original-image-static-approve", "artwork-prepare-original-image", "artwork-status",
+             "artwork-image-preparation-retry", "artwork-model-preparation-discard",
+             "artwork-model-preparation-retry", "artwork-icc-validation-status", "artwork-approve",
+             "artwork-register", "hayes-refresh-placed-artwork":
+            result = try await executeArtworkIntakeAndApproval(operation, request: request, id: id,
+                context: context, api: api, current: current, fields: fields)
+        case "plaque-prepare", "wall-finish-prepare", "plaque-apply", "wall-finish-apply", "plaque-cancel",
+             "wall-finish-cancel", "shared-bench-prepare", "shared-bench-apply", "bench-prepare", "bench-apply",
+             "artwork-placement-move", "artwork-interpretation-set", "artwork-placement-rotate":
+            result = try await executeDecorAndPlacement(operation, request: request, id: id, context: context,
+                api: api, current: current, fields: fields)
+        case "applied-draft-save-resume", "save", "reopen-saved", "export-static-status", "export-oex":
+            result = try await executeSaveAndOEX(operation, request: request, id: id, context: context,
+                api: api, current: current, independentFirstArchitecture: independentFirstArchitecture)
+        case "saved-head-static-readiness", "export-static-saved-head",
+             "export-static-native-original-publication", "export-static", "export-static-native-original":
+            result = try await executeStaticPublication(operation, request: request, id: id, context: context,
+                api: api, current: current, fields: fields, bytes: bytes, encoder: encoder)
+        default: throw BridgeFailure("AUTOMATION_OPERATION_UNSUPPORTED")
+        }
+        if !Self.freshResponseOperations.contains(operation) { replay[id] = (bytes, result) }
+        return result
+    }
+
+    private func executeArchitectureAndDiscovery(_ operation: String, request: DocumentValue, id: String,
+        context: Context, api: AuthoringAPI, current: NativeDocumentState, fields: [String: DocumentValue],
+        independentFirstArchitecture: Bool) async throws -> DocumentValue {
+        let result: DocumentValue
+        switch operation {
+        case "first-architecture-create":
             let keys: Set<String> = ["version", "requestId", "operation", "capability", "workspaceId", "tenantId", "principalId", "expectedRevision", "expectedEditVersion", "command"]
             guard firstArchitectureEntry, Set(fields.keys) == keys, await api.admitsPersonalExhibitionCreation else {
                 throw BridgeFailure("EXHIBITION_CREATE_UNAVAILABLE")
@@ -2368,8 +2484,6 @@ public actor NativeAutomationSession {
             guard staged.draft == next.draft else { throw BridgeFailure("NATIVE_DOCUMENT_STATE_CHANGED") }
             firstArchitectureStaged = staged.draft
             result = try value(staged)
-        case let name where Self.privateHostOperations.contains(name):
-            result = try await executePrivateHost(name, request: request, id: id, context: context, api: api, current: current)
         case "exhibition-new":
             try checkedRevision(request, current)
             guard installedAuthoringCLI || independentFirstArchitecture,
@@ -2453,6 +2567,15 @@ public actor NativeAutomationSession {
             }
             let (_, _, refreshed) = try await checked(request)
             guard try value(refreshed) == value(current) else { throw BridgeFailure("NATIVE_DOCUMENT_STATE_CHANGED") }
+        default: throw BridgeFailure("AUTOMATION_OPERATION_UNSUPPORTED")
+        }
+        return result
+    }
+
+    private func executeViewerBudgetAndLighting(_ operation: String, request: DocumentValue, id: String,
+        context: Context, api: AuthoringAPI, current: NativeDocumentState) async throws -> DocumentValue {
+        let result: DocumentValue
+        switch operation {
         case "viewer-budget-inspect":
             guard case .object(let options) = request["command"],
                   options.values.allSatisfy({ $0.string != nil }) else { throw BridgeFailure("AUTOMATION_COMMAND_INVALID") }
@@ -2640,6 +2763,15 @@ public actor NativeAutomationSession {
                 }
                 sceneProposals.removeValue(forKey: proposalId)
             }
+        default: throw BridgeFailure("AUTOMATION_OPERATION_UNSUPPORTED")
+        }
+        return result
+    }
+
+    private func executeThumbnailAndReviewedArtwork(_ operation: String, request: DocumentValue, id: String,
+        context: Context, api: AuthoringAPI, current: NativeDocumentState) async throws -> DocumentValue {
+        let result: DocumentValue
+        switch operation {
         case "thumbnail-prepare", "thumbnail-status", "thumbnail-select":
             result = try await thumbnailCandidate(request, id: id, context: context, api: api, current: current)
         case "read": result = try await statusValue()
@@ -2730,6 +2862,16 @@ public actor NativeAutomationSession {
             let command = try NativeAutomationReplacementCommand(request)
             guard await admitsReplacement(command, api: api) else { throw BridgeFailure("ARTWORK_REPLACEMENT_UNAVAILABLE") }
             result = try await replaceReviewedArtwork(request, command: command, id: id, context: context, api: api, current: current)
+        default: throw BridgeFailure("AUTOMATION_OPERATION_UNSUPPORTED")
+        }
+        return result
+    }
+
+    private func executeWorkspaceFurnishings(_ operation: String, request: DocumentValue, id: String,
+        context: Context, api: AuthoringAPI, current: NativeDocumentState,
+        fields: [String: DocumentValue]) async throws -> DocumentValue {
+        let result: DocumentValue
+        switch operation {
         case "workspace-material-intake-create", "workspace-material-intake-status",
              "workspace-material-intake-upload", "workspace-material-intake-complete",
              "workspace-material-intake-cancel", "workspace-material-intake-retry",
@@ -3020,6 +3162,15 @@ public actor NativeAutomationSession {
                 try checkedRevision(request, latest)
                 result = .object(["changed": .bool(false), "document": try value(latest)])
             }
+        default: throw BridgeFailure("AUTOMATION_OPERATION_UNSUPPORTED")
+        }
+        return result
+    }
+
+    private func executeFramesAndPortals(_ operation: String, request: DocumentValue, id: String,
+        context: Context, api: AuthoringAPI, current: NativeDocumentState) async throws -> DocumentValue {
+        let result: DocumentValue
+        switch operation {
         case "workspace-frame-image-fit-prepare":
             try checkedRevision(request, current)
             guard selectedOEXFormat == nil, !installedImageCLI, !current.dirty, current.pending == nil else {
@@ -3218,6 +3369,16 @@ public actor NativeAutomationSession {
             } else {
                 result = .object(["changed": .bool(false), "document": try value(current)])
             }
+        default: throw BridgeFailure("AUTOMATION_OPERATION_UNSUPPORTED")
+        }
+        return result
+    }
+
+    private func executeWorkspaceTransferAndSurfaces(_ operation: String, request: DocumentValue, id: String,
+        context: Context, api: AuthoringAPI, current: NativeDocumentState,
+        fields: [String: DocumentValue]) async throws -> DocumentValue {
+        let result: DocumentValue
+        switch operation {
         case "workspace-material-floor-apply", "workspace-material-wall-apply":
             guard selectedOEXFormat == nil else { throw BridgeFailure("WORKSPACE_MATERIAL_UNAVAILABLE") }
             try checkedRevision(request, current)
@@ -3309,18 +3470,6 @@ public actor NativeAutomationSession {
                 selectedOEXFormat = nil
             }
             result = .object(["document": storedValue, "receipt": recorded])
-        case NativeReciprocalDoorEdit.automationPrepare:
-            let edit = try NativeReciprocalDoorEdit.automationCommand(request["command"])
-            guard let etag = current.etag, request["command"]["etag"] == .string(etag) else {
-                throw BridgeFailure("EXHIBITION_COMPARISON_STALE")
-            }
-            let draft = try await api.prepareReciprocalDoorEdit(edit, in: current)
-            let (_, _, latest) = try await checked(request)
-            guard try value(latest) == value(current) else { throw BridgeFailure("NATIVE_DOCUMENT_STATE_CHANGED") }
-            try Task.checkCancellation()
-            guard let draft else { return .object(["changed": .bool(false), "proposalId": .null]) }
-            reciprocalDoorProposals[id] = (edit, draft.candidate, current.revision, etag)
-            result = .object(["changed": .bool(true), "proposalId": .string(id), "candidate": draft.candidate])
         case NativeReciprocalDoorEdit.automationApply, NativeReciprocalDoorEdit.automationCancel:
             guard let proposalId = request["proposalId"].string,
                   let (edit, candidate, revision, etag) = reciprocalDoorProposals[proposalId],
@@ -3532,8 +3681,15 @@ public actor NativeAutomationSession {
             var next = current
             next.draft = try proposal.applyReply(reply, to: current)
             result = try value(await bridge.saveDocumentState(context, state: next))
-        case let name where Self.currentImageThumbnailOperations.contains(name):
-            result = try await executeCurrentImageThumbnail(name, request: request, id: id, api: api, current: current)
+        default: throw BridgeFailure("AUTOMATION_OPERATION_UNSUPPORTED")
+        }
+        return result
+    }
+
+    private func executeCatalogueAndHayes(_ operation: String, request: DocumentValue, id: String,
+        context: Context, api: AuthoringAPI, current: NativeDocumentState) async throws -> DocumentValue {
+        let result: DocumentValue
+        switch operation {
         case "catalog-read":
             let artists = try await api.artists(), artworks = try await api.artworks()
             guard artists.nextCursor == nil, artworks.nextCursor == nil else { throw BridgeFailure("AUTOMATION_CATALOG_PAGE_LIMIT") }
@@ -3705,6 +3861,16 @@ public actor NativeAutomationSession {
             } else {
                 result = try value(finished.receipt)
             }
+        default: throw BridgeFailure("AUTOMATION_OPERATION_UNSUPPORTED")
+        }
+        return result
+    }
+
+    private func executeArtworkIntakeAndApproval(_ operation: String, request: DocumentValue, id: String,
+        context: Context, api: AuthoringAPI, current: NativeDocumentState,
+        fields: [String: DocumentValue]) async throws -> DocumentValue {
+        let result: DocumentValue
+        switch operation {
         case "gpu-model-prepare", "gpu-model-status", "gpu-model-cancel", "gpu-model-retry", "gpu-model-review", "gpu-model-selection", "gpu-model-clear-cancelled", "gpu-model-clear-selected":
             result = try await executeGPUModel(operation, request: request, context: context, current: current, api: api)
         case "compact-model-prepare", "compact-model-status", "compact-model-retry", "compact-model-cancel", "compact-model-approve", "compact-model-refresh-placement":
@@ -4106,6 +4272,16 @@ public actor NativeAutomationSession {
             try draft.refreshHayesArtwork(snapshot.artwork, placementId: placementId)
             var next = current; next.draft = draft
             result = try value(await bridge.saveDocumentState(context, state: next))
+        default: throw BridgeFailure("AUTOMATION_OPERATION_UNSUPPORTED")
+        }
+        return result
+    }
+
+    private func executeDecorAndPlacement(_ operation: String, request: DocumentValue, id: String,
+        context: Context, api: AuthoringAPI, current: NativeDocumentState,
+        fields: [String: DocumentValue]) async throws -> DocumentValue {
+        let result: DocumentValue
+        switch operation {
         case "plaque-prepare", "wall-finish-prepare":
             try checkedRevision(request, current)
             guard !current.dirty, current.pending == nil, let draft = current.draft, let etag = current.etag else {
@@ -4289,6 +4465,16 @@ public actor NativeAutomationSession {
             var next = current
             next.draft = draft
             result = try value(await bridge.saveDocumentState(context, state: next))
+        default: throw BridgeFailure("AUTOMATION_OPERATION_UNSUPPORTED")
+        }
+        return result
+    }
+
+    private func executeSaveAndOEX(_ operation: String, request: DocumentValue, id: String, context: Context,
+        api: AuthoringAPI, current: NativeDocumentState,
+        independentFirstArchitecture: Bool) async throws -> DocumentValue {
+        let result: DocumentValue
+        switch operation {
         case "applied-draft-save-resume":
             result = try await resumeAppliedDraftSave(request, id: id, context: context, api: api, current: current)
         case "save":
@@ -4394,6 +4580,16 @@ public actor NativeAutomationSession {
                                                     "sha256": .string(sha256), "etag": .string(etag)]
             if !confirmed { receipt["commitState"] = .string("committed-path-unconfirmed") }
             result = .object(receipt)
+        default: throw BridgeFailure("AUTOMATION_OPERATION_UNSUPPORTED")
+        }
+        return result
+    }
+
+    private func executeStaticPublication(_ operation: String, request: DocumentValue, id: String,
+        context: Context, api: AuthoringAPI, current: NativeDocumentState, fields: [String: DocumentValue],
+        bytes: Data, encoder: JSONEncoder) async throws -> DocumentValue {
+        let result: DocumentValue
+        switch operation {
         case "saved-head-static-readiness":
             try checkedRevision(request, current)
             guard let owner = existingWorkspaceV5, let manifest = runtimeManifest, selectedOEXFormat == nil,
@@ -4567,9 +4763,9 @@ public actor NativeAutomationSession {
                                                          nativeOriginal: nativeOriginal, detailJobId: detailJobId))
         default: throw BridgeFailure("AUTOMATION_OPERATION_UNSUPPORTED")
         }
-        if !Self.freshResponseOperations.contains(operation) { replay[id] = (bytes, result) }
         return result
     }
+
     private func waitForStaticExport(_ context: Context, publication frozen: NativePublication, path: String,
                                      nativeOriginal: Bool, detailJobId: String?) async throws -> NativeStaticExportReceipt {
         do {
