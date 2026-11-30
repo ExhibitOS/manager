@@ -3221,7 +3221,7 @@ pub(crate) mod normal_oex_release_declaration_tests {
         payload.workspace_v5_validation = true;
         assert!(payload.workspace_furnishing_catalog().is_err());
         payload.workspace_v5_validation = false;
-        payload.workspace_import = Some(WorkspaceImport::V7);
+        payload.workspace_import = Some((WorkspaceImport::V7, true));
         assert!(payload.workspace_furnishing_catalog().is_err());
         payload.workspace_import = None;
         let marker = payload.manifest.files.iter_mut().find(|file| file.path == QUIET_OAK_FLOOR_MARKER.0).unwrap();
