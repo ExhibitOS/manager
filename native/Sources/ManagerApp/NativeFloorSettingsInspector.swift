@@ -9,6 +9,7 @@ struct NativeFloorSettingsInspector: View {
     let ready: Bool
     @State private var confirmSoundReset = false
     @State private var resetTarget: FloorSettings.Target?
+    @State private var catalogueUpdateAccess: UUID?
 
     private func requestSoundReset() {
         guard let target = model.floorTarget else { return }
@@ -107,6 +108,11 @@ struct NativeFloorSettingsInspector: View {
             } else if model.privateFloorLoadFailed {
                 Button("헤링본 재질 목록 다시 확인") { Task { await model.loadPrivateFloorCatalog() } }
             }
+            if model.floorCatalogueUpdateAvailable {
+                Button("기본 바닥재 업데이트", systemImage: "arrow.down.circle") {
+                    catalogueUpdateAccess = model.viewportAccessID
+                }.disabled(!ready || model.busy || model.pending)
+            }
             Button("승인된 콘크리트 발소리 입력") { model.stageConcreteFootsteps() }
                 .disabled(!ready || !model.canStageConcreteFootsteps)
             Text("선택한 바닥의 발소리를 승인된 녹음으로 바꿉니다. 바닥 외관은 유지합니다. 바닥 재질의 소리 설정이 있으면 변경할 수 없습니다.")
@@ -118,6 +124,10 @@ struct NativeFloorSettingsInspector: View {
             if model.floorDirty && !model.canEditFloor {
                 Button("바닥 입력 되돌리기") { model.discardFloor() }
                     .disabled(model.busy || model.pending || model.architectureApplying || model.placingArtwork)
+            }
+        }.sheet(isPresented: Binding(get: { catalogueUpdateAccess != nil }, set: { if !$0 { catalogueUpdateAccess = nil } })) {
+            if let catalogueUpdateAccess {
+                FloorCatalogueUpdateView(model: model, access: catalogueUpdateAccess)
             }
         }.confirmationDialog("이 바닥의 발소리를 재설정할까요?", isPresented: $confirmSoundReset, titleVisibility: .visible) {
             Button("발소리 재설정") {

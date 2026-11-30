@@ -2311,6 +2311,22 @@ final class ExhibitionModel: ObservableObject {
             && session?.advertisesCurrentDefaultCatalogueUpdate == true
     }
 
+    var floorCatalogueUpdateAvailable: Bool {
+        viewportCredentials != nil && !selectedBoundedPolicy && session?.advertisesFloorCatalogueUpdate == true
+    }
+
+    func withFloorCatalogueUpdateAccess<T>(_ access: UUID, _ body: (AuthoringAPI) async throws -> T) async throws -> T {
+        guard floorCatalogueUpdateAvailable, access == viewportAccessID, !busy, !entrancePreviewActive,
+              !placingArtwork, !architectureApplying, !pending, let api else {
+            throw AuthoringFailure("FLOOR_RELEASE_UNAVAILABLE")
+        }
+        workViewport = .blocked
+        defer { workViewport = nil }
+        let result = try await body(api)
+        guard access == viewportAccessID else { throw AuthoringFailure("ACCOUNT_CHANGED") }
+        return result
+    }
+
     func withWorkspaceFurnishingAccess<T>(_ access: UUID, _ body: (AuthoringAPI) async throws -> T) async throws -> T {
         guard workspaceFurnishingIntakeAvailable, access == viewportAccessID, !busy, !entrancePreviewActive, !infoStandPreviewing,
               !placingArtwork, !architectureApplying, !pending, let api else {
@@ -3065,6 +3081,11 @@ final class ExhibitionModel: ObservableObject {
         privateFloorCatalog = nil
         privateFloorImage = nil
         privateFloorLoadFailed = false
+    }
+    func reloadPrivateFloorCatalogue(access: UUID) async {
+        guard viewportAccessID == access else { return }
+        clearPrivateFloorCatalog()
+        await loadPrivateFloorCatalog()
     }
     func loadPrivateFloorCatalog() async {
         guard privateFloorRuntimeAvailable, privateFloorCatalog == nil, privateFloorRequestID == nil, let api else { return }
