@@ -374,7 +374,7 @@ when the fixed bundle needs updating. The launcher retains the previous
 bundle and verifies the app and native helper against their approved
 designated requirements before reuse.
 
-To include a reviewed Help/source tree, pass `--legal-resources DIR`,
+To include the reviewed Help and legal resources, pass `--legal-resources DIR`,
 `--legal-inventory FILE`, and `--legal-inventory-sha SHA` to `prepare`. The
 inventory lists each `path`, `bytes`, and `sha256`, including `index.html`.
 Preparation checks the exact tree and copies only listed files. The signed
@@ -1085,13 +1085,40 @@ the47-row ledger and existing owner/preservation checks remain unchanged. Use
 the reviewed Native/runtime pair: older closed Native reply readers reject the
 new optional field. This adds no fresh-workspace or interrupted recovery route.
 
-`--legal-resources /absolute/prepared-directory` copies an existing license/source
-index and its files to `Contents/Resources/NativeRuntime-Legal`. The Help menu's
-“라이선스 및 소스 보기” command opens that local `index.html`; it is disabled when
-the index is absent. This companion stays outside the runtime inventory. Its
-actual corresponding-source/notices contents and owning-app resource seal must
-be reviewed and recorded with the delivered app; copying it does not establish
-redistribution qualification or change runtime admission.
+`--legal-resources /absolute/prepared-directory` copies the local legal resource
+tree to `Contents/Resources/NativeRuntime-Legal` with its own inventory.
+The Help menu's “라이선스 및 소스 보기” command opens the local `index.html` when
+it is present. Keep the applicable accompanying licenses, notices,
+attributions and delivery instructions in this tree. The index can link to
+full source archives and relinkability materials delivered as separate assets
+through the GitHub release for the binary.
+
+### GitHub release source and notice record
+
+The Manager macOS release publisher owns one record for each exact downloadable
+binary and its selected runtime. Keep this record alongside the existing release
+evidence. Record the following for the proposed delivery.
+
+- Join the SHA-256 of the version-1 build receipt, its `runtimeManifestSHA256`
+  and `legalInventorySHA256`, the assembly and sealing receipts, and the final
+  download's name, byte length and SHA-256. Keep the existing Developer ID
+  identity evidence and, where used, the signed native Runtime envelope and
+  the `keyId` verified against the [existing trust policy](../docs/signed-releases.md).
+- For each component in the selected artifact, record its version or source
+  commit and any required local notice paths. Where the component's reviewed
+  delivery terms require corresponding source or relinkability, record the
+  exact GitHub assets that supply the applicable source, patches, build inputs,
+  relinkable materials and instructions.
+- Tie each download to its repository, fixed tag, resolved commit, release
+  ID, asset ID, asset name, byte length and verified SHA-256. Use fixed
+  tag-and-asset links in the local index. Record immutable release and
+  attestation evidence when verified, and verify that the intended binary
+  recipients can retrieve the matching materials. See GitHub's
+  [immutable release documentation](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases).
+
+Keep the delivery record pending while exact assets, recipient access or
+component-specific review are unresolved. Keep the record outside the copied
+legal resource tree so it can bind the final binary's digest.
 
 ### Stage finalized macOS release inputs
 
@@ -1109,7 +1136,7 @@ Use Python 3.11 or newer. On the clean Manager checkout used for the release
 build, assemble the already-built non-debug app and helper with
 `scripts/package-native-preview.py --release-receipt RECEIPT --app APP
 --swift-executable APP_BINARY --rust-helper HELPER_BINARY --runtime-payload
-RUNTIME --legal-resources SOURCES --legal-inventory SOURCES_INVENTORY`.
+RUNTIME --legal-resources LEGAL_DIR --legal-inventory LEGAL_INVENTORY`.
 Use absolute paths and a new `.app` destination. The v1 JSON receipt records
 `managerCommit`, `managerTree`, `appSHA256`, `helperSHA256`,
 `runtimeManifestSHA256` and `legalInventorySHA256` alongside `version: 1`.
@@ -1119,7 +1146,7 @@ for every resource, including `index.html`.
 
 The assembler verifies both inventories before and after copying and emits a
 receipt for the unsealed app. The 1.25 GiB stage limit includes the finalized
-runtime, bundled source resources, executables and app metadata. The assembler
+runtime, copied legal resources, executables and app metadata. The assembler
 also checks available disk space before copying. The development DMG limit is
 separate. The existing Developer ID app/helper and full-resource validation
 still applies at installed launch. The Help item uses the bundled index.
