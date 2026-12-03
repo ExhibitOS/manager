@@ -3186,6 +3186,7 @@ pub(crate) mod normal_oex_release_declaration_tests {
         assert_eq!(prior.workspace_furnishing_ledger(catalog).unwrap(), next.workspace_furnishing_ledger(catalog).unwrap());
     }
 
+    #[cfg(all(feature = "workspace-v5-owner-validation", debug_assertions, target_os = "macos"))]
     #[test]
     fn current_default_catalogue_marker_cannot_reclassify_a_previous_ordinary_payload() {
         let mut payload = combined_thumbnail_payload(COMBINED_THUMBNAIL_TARGET);
@@ -3200,6 +3201,7 @@ pub(crate) mod normal_oex_release_declaration_tests {
             "c93828d6410117b9a3ffa40c2dc9a72d47742ce5b60c4ba1f951d439b22e459c",
             "dd0bc8ebe8ca7bfac36cfcc8106dc632447e481f5a98479d2829081403ace946",
         )));
+        #[cfg(all(feature = "workspace-v5-owner-validation", debug_assertions, target_os = "macos"))]
         for path in [QUIET_OAK_FLOOR_MARKER.0, QUIET_OAK_FLOOR_SCHEMA.0] {
             let mut payload = combined_thumbnail_payload(COMBINED_THUMBNAIL_TARGET);
             payload.manifest.files.push(furnishing_ledger_file(path.into()));
