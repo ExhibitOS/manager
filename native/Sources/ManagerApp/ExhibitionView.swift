@@ -2508,7 +2508,7 @@ final class ExhibitionModel: ObservableObject {
         _ operation: LocalAuthoringRequest.Operation,
         api originalAPI: AuthoringAPI,
         verifyOwner: () async throws -> Void,
-        currentOwner: () -> Bool
+        currentOwner: @escaping () -> Bool
     ) async throws -> DocumentValue {
         guard !busy, !placingArtwork, !architectureApplying, !entrancePreviewActive,
               !oexImport.busy, !selectedBoundedPolicy, !ordinaryBoundedRuntime,
