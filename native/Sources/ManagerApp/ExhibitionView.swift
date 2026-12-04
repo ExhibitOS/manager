@@ -2541,6 +2541,7 @@ final class ExhibitionModel: ObservableObject {
                   source.dirty || saved.draft == draft else {
                 throw AuthoringFailure("EXHIBITION_COMPARISON_STALE", status: 409)
             }
+            @MainActor
             func checkEdit(_ scope: LocalAuthoringRequest.Scope, requiresDirty: Bool) async throws {
                 guard scope.workspaceId == source.workspaceId, scope.tenantId == source.tenantId,
                       scope.principalId == source.principalId, scope.expectedExhibitionId == draft.id,
