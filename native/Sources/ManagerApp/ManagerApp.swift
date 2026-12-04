@@ -119,10 +119,17 @@ final class ManagerModel: ObservableObject {
     private var retainedAuthoring: RetainedAuthoring?
     private var retainedAuthoringGeneration = UUID()
     private var connectedAuthoringListener: LocalAuthoringListener?
+    private var connectedAuthoringListenerRetiring = false
     private(set) var connectedAuthoringRequestInFlight = false
 
     private func startConnectedAuthoringListener() {
-        guard connectedAuthoringListener == nil else { return }
+        guard connectedAuthoringListener == nil, !connectedAuthoringListenerRetiring,
+              !quitting, !pendingRestoration, authoringReady,
+              let binding = retainedAuthoring, !binding.selectedOex, let native,
+              binding.matches(context: context, status: native),
+              authoring.exhibitionAPI === binding.api, authoring.session == binding.session,
+              exhibitions.retainsAuthoring(api: binding.api, session: binding.session, credentials: binding.credentials)
+        else { return }
         let generation = retainedAuthoringGeneration
         do {
             connectedAuthoringListener = try LocalAuthoringListener.start { [weak self] request in
@@ -172,14 +179,22 @@ final class ManagerModel: ObservableObject {
     }
 
     private func invalidateRetainedAuthoring() {
-        connectedAuthoringListener?.stop()
-        connectedAuthoringListener = nil
         if let binding = retainedAuthoring {
             if !binding.selectedOex { automaticAuthoringRecoveryBlocked = true }
             authoringHealthPending = true; exhibitions.viewportController.runtimeAvailable = false
         }
         retainedAuthoring = nil; retainedAuthoringGeneration = UUID()
         exhibitions.invalidateCatalogThumbnailAuthority()
+        guard let listener = connectedAuthoringListener else { return }
+        connectedAuthoringListener = nil
+        connectedAuthoringListenerRetiring = true
+        listener.stop(onRetired: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.connectedAuthoringListenerRetiring = false
+                self.startConnectedAuthoringListener()
+            }
+        })
     }
     private var startAfterPrepare = false
     private var serviceRequested = false
