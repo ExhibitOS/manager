@@ -2494,11 +2494,122 @@ final class ExhibitionModel: ObservableObject {
             notice = "관람 계획 입력을 확인하고 적용하거나 취소한 뒤 진행하세요."
             return
         }
-        workViewport = viewport; failure = nil; notice = ""
-        defer { workViewport = nil }
-        do { try await body() }
+        do { try await performEditorWork(viewport: viewport, body) }
         catch { failure = error as? AuthoringFailure ?? AuthoringFailure((error as? BridgeFailure)?.code ?? "CONNECTION_FAILED") }
     }
+
+    private func performEditorWork<T>(viewport: WorkViewport, _ body: () async throws -> T) async rethrows -> T {
+        workViewport = viewport; failure = nil; notice = ""
+        defer { workViewport = nil }
+        return try await body()
+    }
+
+    func runConnectedAuthoring(
+        _ operation: LocalAuthoringRequest.Operation,
+        api originalAPI: AuthoringAPI,
+        verifyOwner: () async throws -> Void,
+        currentOwner: () -> Bool
+    ) async throws -> DocumentValue {
+        guard !busy, !placingArtwork, !architectureApplying, !entrancePreviewActive,
+              !oexImport.busy, !selectedBoundedPolicy, !ordinaryBoundedRuntime,
+              api === originalAPI, let read else {
+            throw AuthoringFailure("AUTOMATION_EDITOR_UNAVAILABLE")
+        }
+        let access = viewportAccessID
+        func requireCurrentOwner() throws {
+            guard currentOwner(), api === originalAPI, viewportAccessID == access else {
+                throw AuthoringFailure("AUTOMATION_SCOPE_CHANGED")
+            }
+        }
+        func rejoinDocument() async throws -> NativeDocumentState {
+            let stored = try await read()
+            try requireCurrentOwner()
+            guard let state, Self.sameConnectedDocument(state, stored) else {
+                throw AuthoringFailure("NATIVE_DOCUMENT_STATE_CHANGED")
+            }
+            return stored
+        }
+        return try await performEditorWork(viewport: .blocked) {
+            try await verifyOwner()
+            let source = try await rejoinDocument()
+            guard let draft = source.draft, let etag = source.etag else {
+                throw AuthoringFailure("EXHIBITION_EXPORT_SAVE_REQUIRED")
+            }
+            let saved = try await originalAPI.exhibition(draft.id)
+            guard saved.etag == etag,
+                  saved.draft.document["editVersion"].integer == source.savedEditVersion,
+                  source.dirty || saved.draft == draft else {
+                throw AuthoringFailure("EXHIBITION_COMPARISON_STALE", status: 409)
+            }
+            func checkEdit(_ scope: LocalAuthoringRequest.Scope, requiresDirty: Bool) async throws {
+                guard scope.workspaceId == source.workspaceId, scope.tenantId == source.tenantId,
+                      scope.principalId == source.principalId, scope.expectedExhibitionId == draft.id,
+                      scope.expectedRevision == source.revision, scope.expectedETag == etag,
+                      scope.expectedEditVersion == draft.document["editVersion"].integer else {
+                    throw AuthoringFailure("NATIVE_DOCUMENT_STATE_CHANGED", status: 409)
+                }
+                let policy = try await originalAPI.nativeViewportPolicy(draft.id)
+                let editing = try await publishedEditingAccess(draft.id, api: originalAPI, expected: saved)
+                guard !editing.immutable, policy.confirmsOrdinaryDraft,
+                      policy.exhibitionId == draft.id, policy.revision == saved.revision, policy.etag == etag else {
+                    throw AuthoringFailure("AUTOMATION_EDITOR_UNAVAILABLE")
+                }
+                try saved.requireSameComparison(await originalAPI.exhibition(draft.id))
+                let latest = try await rejoinDocument()
+                guard Self.sameConnectedDocument(latest, source) else {
+                    throw AuthoringFailure("NATIVE_DOCUMENT_STATE_CHANGED", status: 409)
+                }
+                guard latest.pending == nil, latest.dirty == requiresDirty,
+                      !immutable, !formDirty, !floorDirty, !positionDirty, !architectureDirty,
+                      !viewingPlanDirty, viewingPointInput == nil, try appliedFields() == draft else {
+                    throw AuthoringFailure("AUTOMATION_EDITOR_INPUT_PENDING", status: 409)
+                }
+            }
+
+            var resultSaved = saved
+            switch operation {
+            case .read:
+                break
+            case let .move(scope, placementId, position):
+                try await checkEdit(scope, requiresDirty: false)
+                var next = draft
+                try next.movePlacement(placementId, position: position)
+                try await persistPlacementMove(next, in: source)
+                try requireCurrentOwner()
+                syncFields()
+            case let .save(scope):
+                try await checkEdit(scope, requiresDirty: true)
+                try await saveActiveDraft(connectedOwner: requireCurrentOwner)
+                resultSaved = try await originalAPI.exhibition(draft.id)
+                guard resultSaved.etag != etag, resultSaved.draft == draft, state?.dirty == false else {
+                    throw AuthoringFailure("EXHIBITION_COMPARISON_STALE", status: 409)
+                }
+            }
+
+            let result = try await rejoinDocument()
+            guard let current = result.draft, current.id == draft.id, result.etag == resultSaved.etag,
+                  result.savedEditVersion == resultSaved.draft.document["editVersion"].integer,
+                  result.dirty || current == resultSaved.draft,
+                  let revision = Int64(exactly: result.revision) else {
+                throw AuthoringFailure("EXHIBITION_COMPARISON_STALE", status: 409)
+            }
+            return .object([
+                "workspaceId": .string(result.workspaceId), "tenantId": .string(result.tenantId),
+                "principalId": .string(result.principalId), "exhibitionId": .string(current.id),
+                "revision": .integer(revision), "editVersion": current.document["editVersion"],
+                "studioRevision": .integer(Int64(resultSaved.revision)), "etag": .string(resultSaved.etag),
+                "dirty": .bool(dirty), "pending": .bool(result.pending != nil), "document": current.document,
+            ])
+        }
+    }
+
+    private static func sameConnectedDocument(_ left: NativeDocumentState, _ right: NativeDocumentState) -> Bool {
+        left.revision == right.revision && left.workspaceId == right.workspaceId
+            && left.tenantId == right.tenantId && left.principalId == right.principalId
+            && left.draft == right.draft && left.etag == right.etag && left.savedEditVersion == right.savedEditVersion
+            && left.pending?.requestId == right.pending?.requestId
+    }
+
     private func persist(_ value: NativeDocumentState, recordUndo: Bool = true) async throws {
         guard let write else { throw AuthoringFailure("EXHIBITION_STORE_REQUIRED") }
         let old = state?.draft
@@ -4374,110 +4485,123 @@ final class ExhibitionModel: ObservableObject {
 
     func save(viewerBudgetPolicy: DocumentValue? = nil, expectedBudgetState: NativeDocumentState? = nil) async {
         await work {
-            guard let api, var value = state else { return }
-            guard value.pending?.productImage == nil else { throw AuthoringFailure("EXHIBITION_PENDING") }
-            guard !boundedPendingRecoveryBlocked else { throw AuthoringFailure("EXHIBITION_PENDING") }
-            let newBudgetPolicy = viewerBudgetPolicy != nil
-            let budgetPolicy = newBudgetPolicy || ViewerBudgetPolicyRequest.isPending(in: value)
-            let bounded = !budgetPolicy && boundedPlacementCapability != nil
-            let access = viewportAccessID, generation = boundedPolicyGeneration, token = viewportCredentials?.token
-            if newBudgetPolicy {
-                // This policy-only operation must also work when the viewport
-                // cannot render. Publication editability still comes from the
-                // authenticated server, independently of a viewport lock.
-                guard let expectedBudgetState, matchesViewerBudgetSource(expectedBudgetState), !value.dirty,
-                      !dirty, value.pending == nil, !selectedBoundedPolicy,
-                      let base = value.draft, let command = viewerBudgetPolicy,
-                      await api.admitsViewerBudgetPolicy else { throw AuthoringFailure("VIEWER_BUDGET_POLICY_UNAVAILABLE") }
-                let saved = try await api.exhibition(base.id)
-                let editing = try await publishedEditingAccess(base.id, api: api, expected: saved)
-                guard !editing.immutable, saved.draft == base, saved.etag == value.etag else {
-                    throw AuthoringFailure(editing.immutable ? "PUBLISHED_DRAFT_IMMUTABLE" : "EXHIBITION_COMPARISON_STALE")
-                }
-                let proposal = try await api.prepareViewerBudgetPolicy(command, in: value)
-                guard self.api === api, matchesViewerBudgetSource(expectedBudgetState), viewportAccessID == access,
-                      !dirty, !pending else { throw AuthoringFailure("EXHIBITION_SCOPE_CHANGED") }
-                value.draft = try proposal.apply(to: base)
-                if value.draft == base {
-                    notice = "현재 저장된 예산 설정과 같습니다."
+            try await saveActiveDraft(viewerBudgetPolicy: viewerBudgetPolicy, expectedBudgetState: expectedBudgetState)
+        }
+    }
+
+    private func saveActiveDraft(viewerBudgetPolicy: DocumentValue? = nil,
+                                 expectedBudgetState: NativeDocumentState? = nil,
+                                 connectedOwner: (() throws -> Void)? = nil) async throws {
+        guard let api, var value = state else { return }
+        guard value.pending?.productImage == nil else { throw AuthoringFailure("EXHIBITION_PENDING") }
+        guard !boundedPendingRecoveryBlocked else { throw AuthoringFailure("EXHIBITION_PENDING") }
+        let newBudgetPolicy = viewerBudgetPolicy != nil
+        let budgetPolicy = newBudgetPolicy || ViewerBudgetPolicyRequest.isPending(in: value)
+        let bounded = !budgetPolicy && boundedPlacementCapability != nil
+        let access = viewportAccessID, generation = boundedPolicyGeneration, token = viewportCredentials?.token
+        if newBudgetPolicy {
+            // This policy-only operation must also work when the viewport
+            // cannot render. Publication editability still comes from the
+            // authenticated server, independently of a viewport lock.
+            guard let expectedBudgetState, matchesViewerBudgetSource(expectedBudgetState), !value.dirty,
+                  !dirty, value.pending == nil, !selectedBoundedPolicy,
+                  let base = value.draft, let command = viewerBudgetPolicy,
+                  await api.admitsViewerBudgetPolicy else { throw AuthoringFailure("VIEWER_BUDGET_POLICY_UNAVAILABLE") }
+            let saved = try await api.exhibition(base.id)
+            let editing = try await publishedEditingAccess(base.id, api: api, expected: saved)
+            guard !editing.immutable, saved.draft == base, saved.etag == value.etag else {
+                throw AuthoringFailure(editing.immutable ? "PUBLISHED_DRAFT_IMMUTABLE" : "EXHIBITION_COMPARISON_STALE")
+            }
+            let proposal = try await api.prepareViewerBudgetPolicy(command, in: value)
+            guard self.api === api, matchesViewerBudgetSource(expectedBudgetState), viewportAccessID == access,
+                  !dirty, !pending else { throw AuthoringFailure("EXHIBITION_SCOPE_CHANGED") }
+            value.draft = try proposal.apply(to: base)
+            if value.draft == base {
+                notice = "현재 저장된 예산 설정과 같습니다."
+                return
+            }
+        }
+        if value.pending == nil {
+            if budgetPolicy {
+                // Keep the checked policy-only draft. The ordinary durable
+                // Save intent and server CAS below remain the only writer.
+            } else if bounded {
+                guard boundedPlacementReady, !formDirty, !positionDirty, !architectureDirty,
+                      let baseline = boundedPlacementBaseline, let current = value.draft,
+                      let selection = viewportSelection else { throw AuthoringFailure("VIEWPORT_FRAME_STALE") }
+                if current.candidate == baseline.candidate {
+                    value.draft = baseline; try await persist(value); syncFields()
+                    notice = "저장된 배치와 같은 상태입니다."
                     return
                 }
+                var checked = baseline
+                try checked.acceptBoundedPlacement(current.candidate, selection: selection, savedBaseline: baseline)
+            } else {
+                guard !immutable else { throw AuthoringFailure("PUBLISHED_DRAFT_IMMUTABLE", status: 409) }
+                value.draft = try appliedFields()
             }
-            if value.pending == nil {
-                if budgetPolicy {
-                    // Keep the checked policy-only draft. The ordinary durable
-                    // Save intent and server CAS below remain the only writer.
-                } else if bounded {
-                    guard boundedPlacementReady, !formDirty, !positionDirty, !architectureDirty,
-                          let baseline = boundedPlacementBaseline, let current = value.draft,
-                          let selection = viewportSelection else { throw AuthoringFailure("VIEWPORT_FRAME_STALE") }
-                    if current.candidate == baseline.candidate {
-                        value.draft = baseline; try await persist(value); syncFields()
-                        notice = "저장된 배치와 같은 상태입니다."
-                        return
-                    }
-                    var checked = baseline
-                    try checked.acceptBoundedPlacement(current.candidate, selection: selection, savedBaseline: baseline)
-                } else {
-                    guard !immutable else { throw AuthoringFailure("PUBLISHED_DRAFT_IMMUTABLE", status: 409) }
-                    value.draft = try appliedFields()
-                }
-                guard let draft = value.draft else { throw AuthoringFailure("EXHIBITION_REQUIRED") }
-                value.pending = .init(etag: value.etag, draft: draft,
-                    origin: budgetPolicy ? ViewerBudgetPolicyRequest.pendingOrigin : bounded ? "bounded-placement-v1" : nil)
-                try await persist(value) // durable exact intent BEFORE the request
-                if bounded {
-                    guard viewportAccessID == access, boundedPolicyGeneration == generation,
-                          viewportCredentials?.token == token, self.api === api,
-                          state?.pending?.requestId == value.pending?.requestId else { throw AuthoringFailure("EXHIBITION_SCOPE_CHANGED") }
-                }
-                syncEntrance()
-                syncPublicationWatermark()
-            }
-            guard let intent = state?.pending else { throw AuthoringFailure("EXHIBITION_PENDING") }
-            if budgetPolicy {
-                guard let captured = state else { throw AuthoringFailure("EXHIBITION_PENDING") }
-                try await api.validatePendingViewerBudgetPolicy(in: captured)
-                guard self.api === api, state?.revision == captured.revision,
-                      state.map({ ViewerBudgetPolicyRequest.isPending(in: $0) }) == true,
-                      state?.pending?.requestId == intent.requestId else { throw AuthoringFailure("EXHIBITION_SCOPE_CHANGED") }
-            }
-            if try intent.draft.publicationWatermark()?.requiresQualifiedRuntime == true, !publicationWatermarkRuntimeAvailable { throw AuthoringFailure("WATERMARK_RUNTIME_UNAVAILABLE") }
-            let saved: NativeStudioResponse
-            do { saved = try await api.saveExhibition(intent.draft, requestId: intent.requestId, etag: intent.etag) }
-            catch let error as AuthoringFailure {
-                if (!bounded || (viewportAccessID == access && boundedPolicyGeneration == generation && viewportCredentials?.token == token && self.api === api)),
-                   ([400, 403, 412, 422].contains(error.status) || error.code == "PUBLISHED_DRAFT_IMMUTABLE"), var rejected = state,
-                   rejected.pending?.requestId == intent.requestId {
-                    rejected.pending = nil; try await persist(rejected)
-                    if error.code == "PUBLISHED_DRAFT_IMMUTABLE" { storedImmutable = true }
-                }
-                throw error
-            }
-            guard var accepted = state, accepted.pending?.requestId == intent.requestId else { throw AuthoringFailure("EXHIBITION_SCOPE_CHANGED") }
+            guard let draft = value.draft else { throw AuthoringFailure("EXHIBITION_REQUIRED") }
+            value.pending = .init(etag: value.etag, draft: draft,
+                origin: budgetPolicy ? ViewerBudgetPolicyRequest.pendingOrigin : bounded ? "bounded-placement-v1" : nil)
+            try connectedOwner?()
+            try await persist(value) // durable exact intent BEFORE the request
             if bounded {
-                guard viewportAccessID == access, boundedPolicyGeneration == generation, viewportCredentials?.token == token,
-                      self.api === api, let cap = boundedPlacementCapability, let captured = boundedPlacementSession, let live = session,
-                      live.tenantId == captured.tenantId, live.userId == captured.userId, live.role == captured.role,
-                      live.csrfToken == captured.csrfToken, live.expiresAt == captured.expiresAt else { throw AuthoringFailure("EXHIBITION_SCOPE_CHANGED") }
-                let (nextRevision, overflow) = cap.revision.addingReportingOverflow(1)
-                guard !overflow, saved.revision == nextRevision, saved.etag != cap.etag else { throw AuthoringFailure("EXHIBITION_SCOPE_CHANGED") }
+                guard viewportAccessID == access, boundedPolicyGeneration == generation,
+                      viewportCredentials?.token == token, self.api === api,
+                      state?.pending?.requestId == value.pending?.requestId else { throw AuthoringFailure("EXHIBITION_SCOPE_CHANGED") }
             }
-            accepted.draft = saved.draft; accepted.etag = saved.etag; accepted.savedEditVersion = saved.draft.document["editVersion"].integer; accepted.pending = nil
-            try await persist(accepted); comparison = nil; syncFields()
-            if bounded || (budgetPolicy && ordinaryBoundedRuntime) {
-                boundedPlacementCapability = nil; boundedPlacementPolicy = nil; boundedPlacementBaseline = nil
-                boundedPlacementSession = nil; boundedPlacementEpoch = nil; boundedPolicyPending = true; storedImmutable = true
-            }
-            notice = "전시를 저장했습니다. 작품과 권리를 다시 확인한 뒤 미리보기와 내보내기로 진행하세요."
-            if bounded || (budgetPolicy && ordinaryBoundedRuntime) {
-                await prepareOrdinaryBoundedPlacement()
-                do { try await list() } catch {
-                    if boundedPolicyPending { catalogStatus = "전시 목록을 새로 확인하지 못했습니다." }
-                    else { notice = "전시는 저장했습니다. 전시 목록을 새로 확인하지 못했습니다." }
-                }
-            } else { try await list() }
+            syncEntrance()
+            syncPublicationWatermark()
         }
+        guard let intent = state?.pending else { throw AuthoringFailure("EXHIBITION_PENDING") }
+        if budgetPolicy {
+            guard let captured = state else { throw AuthoringFailure("EXHIBITION_PENDING") }
+            try await api.validatePendingViewerBudgetPolicy(in: captured)
+            guard self.api === api, state?.revision == captured.revision,
+                  state.map({ ViewerBudgetPolicyRequest.isPending(in: $0) }) == true,
+                  state?.pending?.requestId == intent.requestId else { throw AuthoringFailure("EXHIBITION_SCOPE_CHANGED") }
+        }
+        if try intent.draft.publicationWatermark()?.requiresQualifiedRuntime == true, !publicationWatermarkRuntimeAvailable { throw AuthoringFailure("WATERMARK_RUNTIME_UNAVAILABLE") }
+        let saved: NativeStudioResponse
+        try connectedOwner?()
+        do { saved = try await api.saveExhibition(intent.draft, requestId: intent.requestId, etag: intent.etag) }
+        catch let error as AuthoringFailure {
+            try connectedOwner?()
+            if (!bounded || (viewportAccessID == access && boundedPolicyGeneration == generation && viewportCredentials?.token == token && self.api === api)),
+               ([400, 403, 412, 422].contains(error.status) || error.code == "PUBLISHED_DRAFT_IMMUTABLE"), var rejected = state,
+               rejected.pending?.requestId == intent.requestId {
+                rejected.pending = nil; try await persist(rejected)
+                if error.code == "PUBLISHED_DRAFT_IMMUTABLE" { storedImmutable = true }
+            }
+            throw error
+        }
+        try connectedOwner?()
+        guard var accepted = state, accepted.pending?.requestId == intent.requestId else { throw AuthoringFailure("EXHIBITION_SCOPE_CHANGED") }
+        if bounded {
+            guard viewportAccessID == access, boundedPolicyGeneration == generation, viewportCredentials?.token == token,
+                  self.api === api, let cap = boundedPlacementCapability, let captured = boundedPlacementSession, let live = session,
+                  live.tenantId == captured.tenantId, live.userId == captured.userId, live.role == captured.role,
+                  live.csrfToken == captured.csrfToken, live.expiresAt == captured.expiresAt else { throw AuthoringFailure("EXHIBITION_SCOPE_CHANGED") }
+            let (nextRevision, overflow) = cap.revision.addingReportingOverflow(1)
+            guard !overflow, saved.revision == nextRevision, saved.etag != cap.etag else { throw AuthoringFailure("EXHIBITION_SCOPE_CHANGED") }
+        }
+        accepted.draft = saved.draft; accepted.etag = saved.etag; accepted.savedEditVersion = saved.draft.document["editVersion"].integer; accepted.pending = nil
+        try await persist(accepted); comparison = nil; syncFields()
+        if bounded || (budgetPolicy && ordinaryBoundedRuntime) {
+            boundedPlacementCapability = nil; boundedPlacementPolicy = nil; boundedPlacementBaseline = nil
+            boundedPlacementSession = nil; boundedPlacementEpoch = nil; boundedPolicyPending = true; storedImmutable = true
+        }
+        notice = "전시를 저장했습니다. 작품과 권리를 다시 확인한 뒤 미리보기와 내보내기로 진행하세요."
+        if bounded || (budgetPolicy && ordinaryBoundedRuntime) {
+            await prepareOrdinaryBoundedPlacement()
+            do { try await list() } catch {
+                if boundedPolicyPending { catalogStatus = "전시 목록을 새로 확인하지 못했습니다." }
+                else { notice = "전시는 저장했습니다. 전시 목록을 새로 확인하지 못했습니다." }
+            }
+        } else if connectedOwner != nil {
+            do { try await list() }
+            catch { notice = "전시는 저장했습니다. 전시 목록을 새로 확인하지 못했습니다." }
+        } else { try await list() }
     }
     var canCopyForEditing: Bool { !busy && copySourceAvailable }
     /// A native saved draft may be copied without turning input buffers or a
@@ -4625,11 +4749,18 @@ final class ExhibitionModel: ObservableObject {
     }
     func movePlacement() async {
         await work {
-            guard !immutable, !pending, var value = state else { throw AuthoringFailure("EXHIBITION_PENDING") }
+            guard !immutable, !pending, let value = state else { throw AuthoringFailure("EXHIBITION_PENDING") }
             var next = try appliedFields(allowPosition: true); try next.movePlacement(placementId, position: [x, y, z])
-            value.draft = next; try await persist(value); syncEntrance(); syncInstallation()
-            notice = "작품 위치를 이 Mac에 보관했습니다."
+            try await persistPlacementMove(next, in: value)
         }
+    }
+
+    private func persistPlacementMove(_ draft: NativeExhibitionDraft, in source: NativeDocumentState) async throws {
+        var next = source
+        next.draft = draft
+        try await persist(next)
+        syncEntrance(); syncInstallation()
+        notice = "작품 위치를 이 Mac에 보관했습니다."
     }
     private func syncEntrance() {
         do {

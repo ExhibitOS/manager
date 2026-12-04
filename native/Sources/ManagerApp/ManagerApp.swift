@@ -61,7 +61,7 @@ final class ManagerModel: ObservableObject {
     @Published private(set) var maintenanceProgress: String?
     @Published private(set) var backupLocation: URL?
     var pendingRestoration: Bool { native?.restoration.map { $0.state != "activated" } == true }
-    var canMaintain: Bool { !busy && !runtimeBusy && !quitting && !hasUnsavedAuthoring && !authoring.busy && !authoring.modelWorkerPending && !authoring.gpuPreviewPending && !exhibitions.busy && !exhibitions.oexImport.busy && !exhibitions.oexImport.hasPendingWork && !publication.busy && !staticExport.running && !hosting.running && !hosting.busy && context != nil }
+    var canMaintain: Bool { !connectedAuthoringRequestInFlight && !busy && !runtimeBusy && !quitting && !hasUnsavedAuthoring && !authoring.busy && !authoring.modelWorkerPending && !authoring.gpuPreviewPending && !exhibitions.busy && !exhibitions.oexImport.busy && !exhibitions.oexImport.hasPendingWork && !publication.busy && !staticExport.running && !hosting.running && !hosting.busy && context != nil }
     var hasUnsavedAuthoring: Bool { authoring.dirty || authoring.hasWaitingIntake || exhibitions.dirty || exhibitions.oexImport.hasFile }
     private var bridge: NativeBridge?
     private var pollTask: Task<Void, Never>?
@@ -118,7 +118,62 @@ final class ManagerModel: ObservableObject {
     }
     private var retainedAuthoring: RetainedAuthoring?
     private var retainedAuthoringGeneration = UUID()
+    private var connectedAuthoringListener: LocalAuthoringListener?
+    private var connectedAuthoringRequestInFlight = false
+
+    private func startConnectedAuthoringListener() {
+        guard connectedAuthoringListener == nil else { return }
+        let generation = retainedAuthoringGeneration
+        do {
+            connectedAuthoringListener = try LocalAuthoringListener.start { [weak self] request in
+                guard let self else {
+                    return .failure(requestId: request.requestId, code: "AUTOMATION_SCOPE_CHANGED")
+                }
+                return await self.runConnectedAuthoring(request, generation: generation)
+            }
+        } catch {
+            Logger(subsystem: "org.exhibitos.manager", category: "connected-authoring")
+                .error("Could not start the connected authoring listener.")
+        }
+    }
+
+    private func runConnectedAuthoring(_ request: LocalAuthoringRequest, generation: UUID) async -> LocalAuthoringReply {
+        guard !connectedAuthoringRequestInFlight, !busy, !quitting, !pendingRestoration,
+              generation == retainedAuthoringGeneration, authoringReady,
+              let originalBridge = bridge, let originalContext = context, let binding = retainedAuthoring,
+              !binding.selectedOex, let native, binding.matches(context: originalContext, status: native)
+        else { return .failure(requestId: request.requestId, code: "AUTOMATION_EDITOR_UNAVAILABLE") }
+
+        let editor = exhibitions
+        func current() -> Bool {
+            generation == retainedAuthoringGeneration && bridge === originalBridge
+                && context?.selectionToken == originalContext.selectionToken && context?.activeId == originalContext.activeId
+                && !busy && !quitting && !pendingRestoration && authoringReady
+                && exhibitions === editor && authoring.exhibitionAPI === binding.api && authoring.session == binding.session
+                && editor.retainsAuthoring(api: binding.api, session: binding.session, credentials: binding.credentials)
+                && self.native.map { binding.matches(context: context, status: $0) } == true
+        }
+
+        connectedAuthoringRequestInFlight = true
+        defer { connectedAuthoringRequestInFlight = false }
+        do {
+            guard current() else { throw AuthoringFailure("AUTOMATION_SCOPE_CHANGED") }
+            let result = try await editor.runConnectedAuthoring(request.operation, api: binding.api, verifyOwner: {
+                try await binding.revalidate(context: { self.context },
+                                             status: { try await originalBridge.nativeStatus(originalContext) },
+                                             current: current)
+            }, currentOwner: current)
+            guard current() else { throw AuthoringFailure("AUTOMATION_SCOPE_CHANGED") }
+            return .success(requestId: request.requestId, result: result)
+        } catch {
+            let code = (error as? AuthoringFailure)?.code ?? (error as? BridgeFailure)?.code ?? "AUTOMATION_FAILED"
+            return .failure(requestId: request.requestId, code: code)
+        }
+    }
+
     private func invalidateRetainedAuthoring() {
+        connectedAuthoringListener?.stop()
+        connectedAuthoringListener = nil
         if let binding = retainedAuthoring {
             if !binding.selectedOex { automaticAuthoringRecoveryBlocked = true }
             authoringHealthPending = true; exhibitions.viewportController.runtimeAvailable = false
@@ -138,7 +193,7 @@ final class ManagerModel: ObservableObject {
             && accountPassword.count >= 12 && accountPassword.utf8.count <= 1024
             && accountPassword.unicodeScalars.allSatisfy { !CharacterSet.controlCharacters.contains($0) }
     }
-    var canStop: Bool { !busy && !quitting && !finalizingRestoration && !exhibitions.oexImport.busy && (runtimeBusy || native?.runtime?.hasOwnedProcesses == true) }
+    var canStop: Bool { !connectedAuthoringRequestInFlight && !busy && !quitting && !finalizingRestoration && !exhibitions.oexImport.busy && (runtimeBusy || native?.runtime?.hasOwnedProcesses == true) }
 
     init(preview: Presentation? = nil) { if let preview { selection.refresh(preview) } }
 
@@ -416,6 +471,7 @@ final class ManagerModel: ObservableObject {
                 automaticAuthoringRecoveryBlocked = false
                 authoringHealthPending = false
                 exhibitions.viewportController.runtimeAvailable = authoringReady
+                if !selected { startConnectedAuthoringListener() }
             } else { exhibitions.entranceCredentialRenewalFailed() }
         } catch {
             invalidateRetainedAuthoring()
@@ -454,7 +510,7 @@ final class ManagerModel: ObservableObject {
     }
 
     func stop() async {
-        guard !busy, !exhibitions.oexImport.busy, let bridge, let context else { return }
+        guard !connectedAuthoringRequestInFlight, !busy, !exhibitions.oexImport.busy, let bridge, let context else { return }
         invalidateRetainedAuthoring()
         busy = true; failure = nil; startAfterPrepare = false
         defer { busy = false }
@@ -631,6 +687,7 @@ final class ManagerModel: ObservableObject {
     }
 
     func stopForQuit() async -> Bool {
+        guard !connectedAuthoringRequestInFlight else { return false }
         quitting = true; startAfterPrepare = false
         defer { quitting = false }
         while busy || exhibitions.oexImport.busy { try? await Task.sleep(for: .milliseconds(100)) }
