@@ -119,7 +119,7 @@ final class ManagerModel: ObservableObject {
     private var retainedAuthoring: RetainedAuthoring?
     private var retainedAuthoringGeneration = UUID()
     private var connectedAuthoringListener: LocalAuthoringListener?
-    private var connectedAuthoringRequestInFlight = false
+    private(set) var connectedAuthoringRequestInFlight = false
 
     private func startConnectedAuthoringListener() {
         guard connectedAuthoringListener == nil else { return }
@@ -799,6 +799,7 @@ final class ManagerDelegate: NSObject, NSApplicationDelegate {
         return false
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if model?.connectedAuthoringRequestInFlight == true { return .terminateCancel }
         if let capture, capture.requested {
             if capture.mayTerminate { return .terminateNow }
             capture.cancel(); return .terminateCancel

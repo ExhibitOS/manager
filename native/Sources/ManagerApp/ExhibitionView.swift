@@ -2574,7 +2574,7 @@ final class ExhibitionModel: ObservableObject {
                 try await checkEdit(scope, requiresDirty: false)
                 var next = draft
                 try next.movePlacement(placementId, position: position)
-                try await persistPlacementMove(next, in: source)
+                try await persistPlacementMove(next, in: source, connectedOwner: requireCurrentOwner)
                 try requireCurrentOwner()
                 syncFields()
             case let .save(scope):
@@ -2610,10 +2610,14 @@ final class ExhibitionModel: ObservableObject {
             && left.pending?.requestId == right.pending?.requestId
     }
 
-    private func persist(_ value: NativeDocumentState, recordUndo: Bool = true) async throws {
+    private func persist(_ value: NativeDocumentState, recordUndo: Bool = true,
+                         connectedOwner: (() throws -> Void)? = nil) async throws {
         guard let write else { throw AuthoringFailure("EXHIBITION_STORE_REQUIRED") }
         let old = state?.draft
-        state = try await write(value)
+        try connectedOwner?()
+        let stored = try await write(value)
+        try connectedOwner?()
+        state = stored
         if old?.id != value.draft?.id { past = []; future = []; viewportSelection = nil; selectedLightId = ""; selectedBenchId = ""; selectedPlaqueId = ""; exportedURL = nil; exportedSHA256 = nil }
         else if recordUndo, let old, old.candidate != value.draft?.candidate {
             past.append(old); future = []
@@ -3784,13 +3788,18 @@ final class ExhibitionModel: ObservableObject {
         if selection.kind != "placement" { catalogArtworkId = "" }
         syncArchitecture()
     }
-    private func list(more: Bool = false) async throws {
+    private func list(more: Bool = false, connectedOwner: (() throws -> Void)? = nil) async throws {
         guard let api else { return }
+        try connectedOwner?()
         let page = try await api.exhibitions(query: query, cursor: more ? cursor : nil)
+        try connectedOwner?()
         if more { items += page.items.filter { row in !items.contains(where: { $0.id == row.id }) } } else { items = page.items }
         cursor = page.nextCursor
         let artworks = try await api.artworks()
-        if await api.admitsSelectedArtworkThumbnailRead {
+        try connectedOwner?()
+        let supportsThumbnailRead = await api.admitsSelectedArtworkThumbnailRead
+        try connectedOwner?()
+        if supportsThumbnailRead {
             catalogThumbnailTail?.cancel()
             catalogImageEpoch = UUID()
             catalogImageSelections = [:]; catalogImages = [:]; catalogImageOrder = []; catalogPreviewFailures = []
@@ -4543,13 +4552,13 @@ final class ExhibitionModel: ObservableObject {
             guard let draft = value.draft else { throw AuthoringFailure("EXHIBITION_REQUIRED") }
             value.pending = .init(etag: value.etag, draft: draft,
                 origin: budgetPolicy ? ViewerBudgetPolicyRequest.pendingOrigin : bounded ? "bounded-placement-v1" : nil)
-            try connectedOwner?()
-            try await persist(value) // durable exact intent BEFORE the request
+            try await persist(value, connectedOwner: connectedOwner) // durable exact intent BEFORE the request
             if bounded {
                 guard viewportAccessID == access, boundedPolicyGeneration == generation,
                       viewportCredentials?.token == token, self.api === api,
                       state?.pending?.requestId == value.pending?.requestId else { throw AuthoringFailure("EXHIBITION_SCOPE_CHANGED") }
             }
+            try connectedOwner?()
             syncEntrance()
             syncPublicationWatermark()
         }
@@ -4570,7 +4579,8 @@ final class ExhibitionModel: ObservableObject {
             if (!bounded || (viewportAccessID == access && boundedPolicyGeneration == generation && viewportCredentials?.token == token && self.api === api)),
                ([400, 403, 412, 422].contains(error.status) || error.code == "PUBLISHED_DRAFT_IMMUTABLE"), var rejected = state,
                rejected.pending?.requestId == intent.requestId {
-                rejected.pending = nil; try await persist(rejected)
+                rejected.pending = nil; try await persist(rejected, connectedOwner: connectedOwner)
+                try connectedOwner?()
                 if error.code == "PUBLISHED_DRAFT_IMMUTABLE" { storedImmutable = true }
             }
             throw error
@@ -4586,7 +4596,9 @@ final class ExhibitionModel: ObservableObject {
             guard !overflow, saved.revision == nextRevision, saved.etag != cap.etag else { throw AuthoringFailure("EXHIBITION_SCOPE_CHANGED") }
         }
         accepted.draft = saved.draft; accepted.etag = saved.etag; accepted.savedEditVersion = saved.draft.document["editVersion"].integer; accepted.pending = nil
-        try await persist(accepted); comparison = nil; syncFields()
+        try await persist(accepted, connectedOwner: connectedOwner)
+        try connectedOwner?()
+        comparison = nil; syncFields()
         if bounded || (budgetPolicy && ordinaryBoundedRuntime) {
             boundedPlacementCapability = nil; boundedPlacementPolicy = nil; boundedPlacementBaseline = nil
             boundedPlacementSession = nil; boundedPlacementEpoch = nil; boundedPolicyPending = true; storedImmutable = true
@@ -4599,8 +4611,11 @@ final class ExhibitionModel: ObservableObject {
                 else { notice = "전시는 저장했습니다. 전시 목록을 새로 확인하지 못했습니다." }
             }
         } else if connectedOwner != nil {
-            do { try await list() }
-            catch { notice = "전시는 저장했습니다. 전시 목록을 새로 확인하지 못했습니다." }
+            do { try await list(connectedOwner: connectedOwner) }
+            catch {
+                try connectedOwner?()
+                notice = "전시는 저장했습니다. 전시 목록을 새로 확인하지 못했습니다."
+            }
         } else { try await list() }
     }
     var canCopyForEditing: Bool { !busy && copySourceAvailable }
@@ -4755,10 +4770,12 @@ final class ExhibitionModel: ObservableObject {
         }
     }
 
-    private func persistPlacementMove(_ draft: NativeExhibitionDraft, in source: NativeDocumentState) async throws {
+    private func persistPlacementMove(_ draft: NativeExhibitionDraft, in source: NativeDocumentState,
+                                      connectedOwner: (() throws -> Void)? = nil) async throws {
         var next = source
         next.draft = draft
-        try await persist(next)
+        try await persist(next, connectedOwner: connectedOwner)
+        try connectedOwner?()
         syncEntrance(); syncInstallation()
         notice = "작품 위치를 이 Mac에 보관했습니다."
     }
