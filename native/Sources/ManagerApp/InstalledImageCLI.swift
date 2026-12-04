@@ -33,6 +33,8 @@ struct ManagerEntryPoint {
         #if !EXHIBITOS_LOCAL_INSTALLED_CLI
         case "--image-cli":
             exit(await InstalledImageCLI.run(Array(arguments.dropFirst())))
+        case "--connected-authoring-cli":
+            exit(LocalAuthoringCLI.run(Array(arguments.dropFirst())))
         #endif
         case "--authoring-cli":
             exit(await InstalledImageCLI.runExport(Array(arguments.dropFirst()), authoring: true, localRuntime: localRuntime))
