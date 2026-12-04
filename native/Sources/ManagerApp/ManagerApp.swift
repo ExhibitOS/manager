@@ -188,9 +188,9 @@ final class ManagerModel: ObservableObject {
         guard let listener = connectedAuthoringListener else { return }
         connectedAuthoringListener = nil
         connectedAuthoringListenerRetiring = true
-        listener.stop(onRetired: { [weak self] in
+        listener.stop(onRetired: { [weak self] returned in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, returned else { return }
                 self.connectedAuthoringListenerRetiring = false
                 self.startConnectedAuthoringListener()
             }
