@@ -3795,11 +3795,11 @@ final class ExhibitionModel: ObservableObject {
         try connectedOwner?()
         if more { items += page.items.filter { row in !items.contains(where: { $0.id == row.id }) } } else { items = page.items }
         cursor = page.nextCursor
+        // A connected placement save changes the exhibition list only.
+        // Leave the artwork catalogue's independently managed refresh alone.
+        guard connectedOwner == nil else { return }
         let artworks = try await api.artworks()
-        try connectedOwner?()
-        let supportsThumbnailRead = await api.admitsSelectedArtworkThumbnailRead
-        try connectedOwner?()
-        if supportsThumbnailRead {
+        if await api.admitsSelectedArtworkThumbnailRead {
             catalogThumbnailTail?.cancel()
             catalogImageEpoch = UUID()
             catalogImageSelections = [:]; catalogImages = [:]; catalogImageOrder = []; catalogPreviewFailures = []
