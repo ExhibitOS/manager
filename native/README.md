@@ -360,6 +360,18 @@ cargo clippy -p exhibitos-lifecycle --locked --bin exhibitos-native --test nativ
 EXHIBITOS_NATIVE_TEST_HELPER=/absolute/path/to/target/debug/exhibitos-native swift test --package-path native
 ```
 
+### Select the integrated baseline and affected build inputs
+
+Before scheduling a build, confirm that its integrated source contains the
+actual required functionality: normally use merged source, or an exact,
+explicitly checked validation feature set. Keep a complete compatible signed
+candidate and reuse clean integrated artifacts whose inputs and compatibility
+are established. Rebuild only affected source, generated or shared-contract
+inputs, and artifacts with changed dependent pins (for example Swift consuming
+an exact Helper hash). Widen the rebuild only when compatibility cannot be
+established. Reuse the existing signing, staging, publication and pin checks.
+This guidance does not add a separate build or execution gate.
+
 ### Type-check Helper function changes before linking
 
 When a Helper function declaration, signature, or call site changes, type-check
