@@ -21,6 +21,29 @@ spec.loader.exec_module(launcher)
 
 
 class ManagerValidationGuiTests(unittest.TestCase):
+    def test_validation_build_identity_checked_before_command(self):
+        guard = Path(__file__).with_name("manager_validation_identity.py")
+        for override in ([], ["--validation-bundle-id", launcher.BUNDLE_ID]):
+            with self.subTest(override=override):
+                result = subprocess.run([sys.executable, "-I", "-B", str(guard), *override],
+                                        check=True, capture_output=True, text=True)
+                self.assertEqual(result.stdout.strip(), launcher.BUNDLE_ID)
+
+        with tempfile.TemporaryDirectory() as temp:
+            marker = Path(temp) / "build-invoked"
+            command = ["--", sys.executable, "-c",
+                       "import pathlib,sys; pathlib.Path(sys.argv[1]).touch()", str(marker)]
+            for wrong in ("org.exhibitos.manager", "", " spaced "):
+                with self.subTest(wrong=wrong):
+                    result = subprocess.run([sys.executable, "-I", "-B", str(guard),
+                                             "--validation-bundle-id", wrong, *command],
+                                            capture_output=True, text=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f"expected {launcher.BUNDLE_ID!r}, actual {wrong!r}", result.stderr)
+                    self.assertFalse(marker.exists())
+            subprocess.run([sys.executable, "-I", "-B", str(guard), *command], check=True)
+            self.assertTrue(marker.exists())
+
     def legal_fixture(self, root):
         legal = root / "legal"
         legal.mkdir()
@@ -212,7 +235,9 @@ class ManagerValidationGuiTests(unittest.TestCase):
             subprocess.run([sys.executable, "-B", str(producer), "--app", str(app), "--swift-executable", str(binary),
                             "--rust-helper", str(binary), "--validation-profile", str(root / "new-profile")],
                            check=True, capture_output=True)
-            self.assertNotIn("CFBundleExecutable", plistlib.loads((app / launcher.INFO).read_bytes()))
+            info = plistlib.loads((app / launcher.INFO).read_bytes())
+            self.assertEqual(info["CFBundleIdentifier"], launcher.BUNDLE_ID)
+            self.assertNotIn("CFBundleExecutable", info)
             self.assertEqual((app / launcher.GUI).read_bytes(), binary.read_bytes())
             self.assertEqual((app / launcher.GUI).stat().st_mode & 0o111, 0)
             self.assertNotEqual((app / launcher.HELPER).stat().st_mode & 0o111, 0)
@@ -245,12 +270,18 @@ class ManagerValidationGuiTests(unittest.TestCase):
             profile.mkdir()
             info = app / launcher.INFO
             info.parent.mkdir(parents=True)
-            info.write_bytes(plistlib.dumps(dict(CFBundleIdentifier="org.exhibitos.manager.other",
-                                                 CFBundleExecutable=launcher.GUI.name)))
-            with patch.object(launcher, "verify_signature") as verify:
-                with self.assertRaisesRegex(launcher.ValidationError, "bundle identifier"):
-                    launcher.verify_bundle(app, profile, {})
-                verify.assert_not_called()
+            for actual in ("org.exhibitos.manager.other", None):
+                with self.subTest(actual=actual):
+                    fields = {"CFBundleExecutable": launcher.GUI.name}
+                    if actual is not None:
+                        fields["CFBundleIdentifier"] = actual
+                    info.write_bytes(plistlib.dumps(fields))
+                    with patch.object(launcher, "verify_signature") as verify:
+                        with self.assertRaises(launcher.ValidationError) as error:
+                            launcher.verify_bundle(app, profile, {})
+                        self.assertIn(f"expected {launcher.BUNDLE_ID!r}", str(error.exception))
+                        self.assertIn(repr(actual) if actual is not None else "<missing>", str(error.exception))
+                        verify.assert_not_called()
 
     def test_rejects_ad_hoc_signature(self):
         with patch.object(launcher, "output", return_value="Signature=adhoc\nTeamIdentifier=not set"):
