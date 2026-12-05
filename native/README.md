@@ -360,6 +360,18 @@ cargo clippy -p exhibitos-lifecycle --locked --bin exhibitos-native --test nativ
 EXHIBITOS_NATIVE_TEST_HELPER=/absolute/path/to/target/debug/exhibitos-native swift test --package-path native
 ```
 
+### Type-check Helper function changes before linking
+
+When a Helper function declaration, signature, or call site changes, type-check
+the `exhibitos-native` binary with the intended link's exact Cargo features,
+`cfg` settings, generated inputs, target and profile. Use the existing matching
+compile-only check or workflow when available. Otherwise, run one targeted
+`cargo check --locked -p exhibitos-lifecycle --bin exhibitos-native` with the
+intended link's target, profile and feature flags, including any disabled
+default features. Run the check as soon as the matching inputs are available,
+before reserving the shared build slot when practical. A passing check or full
+link for identical source and build inputs already satisfies this step.
+
 `scripts/package-native-preview.py` assembles existing built outputs into a new
 headless preview. Supply the debug Swift build and native helper. The preview
 keeps the Swift binary without execute permission and leaves the app launch
