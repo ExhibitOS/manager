@@ -8,12 +8,16 @@ import json
 import mmap
 import os
 import plistlib
+import runpy
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+_identity = runpy.run_path(str(Path(__file__).with_name("manager_validation_identity.py")))
+resolve_validation_bundle_id = _identity["resolve_validation_bundle_id"]
 
 RELEASE_STAGE_MAX_BYTES = 1280 * 1024 ** 2
 
@@ -344,6 +348,8 @@ def assemble_local_cli(args, source_root):
 
 
 def assemble(args, source_root, release=None, local_cli=None):
+    bundle_id = (resolve_validation_bundle_id(getattr(args, 'validation_bundle_id', None))
+                 if release is None and local_cli is None else APP_ID)
     contents = args.app / 'Contents'
     (contents / 'MacOS').mkdir(parents=True)
     (contents / 'Helpers').mkdir()
@@ -403,7 +409,7 @@ def assemble(args, source_root, release=None, local_cli=None):
             target = migration / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source_root / name, target)
-    metadata = dict(CFBundleIdentifier='org.exhibitos.manager', CFBundleName='ExhibitOS Manager',
+    metadata = dict(CFBundleIdentifier=bundle_id, CFBundleName='ExhibitOS Manager',
                     CFBundleDisplayName='ExhibitOS Manager',
                     CFBundlePackageType='APPL', CFBundleVersion='1', CFBundleShortVersionString='0.1.0',
                     LSMinimumSystemVersion='14.0', NSHighResolutionCapable=True,
@@ -432,11 +438,19 @@ def main():
     mode.add_argument('--validation-profile', type=Path)
     mode.add_argument('--release-receipt', type=Path)
     mode.add_argument('--local-cli-receipt', type=Path)
+    parser.add_argument('--validation-bundle-id')
     parser.add_argument('--local-cli-receipt-sha256')
     parser.add_argument('--legal-inventory', type=Path)
     parser.add_argument('--runtime-payload', type=Path)
     parser.add_argument('--legal-resources', type=Path)
     args = parser.parse_args()
+    if args.validation_profile is not None:
+        try:
+            resolve_validation_bundle_id(args.validation_bundle_id)
+        except ValueError as error:
+            parser.exit(1, f'{error}\n')
+    elif args.validation_bundle_id is not None:
+        parser.error('--validation-bundle-id requires --validation-profile')
     assert args.app.is_absolute() and not args.app.exists(), 'New absolute app path required'
     source_root = Path(__file__).resolve().parent.parent
     if args.local_cli_receipt:

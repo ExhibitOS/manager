@@ -367,6 +367,13 @@ entry unset. Use the bundled helper for isolated headless work.
 
 For all local Manager GUI validation, including recipient source builds, use
 `scripts/manager-validation-gui.py` under the normal desktop resource lease.
+Run the validation compiler command through
+`python3 -I -B scripts/manager_validation_identity.py -- <compiler command>`.
+The fixed validation identifier is `org.exhibitos.manager.validation`. The
+optional `--validation-bundle-id` accepts that exact value before the compiler
+command, preview assembly, or validation launcher begins. Preview assembly
+writes the same identifier, and the launcher verifies the assembled identifier
+and designated signing requirement before publishing or opening the app.
 Supply the intended existing profile and the reviewed `--gui-sha`,
 `--helper-sha`, and `--runtime-manifest-sha` pins to every action. Use
 `prepare` with the original `--gui`, `--helper`, and `--runtime` paths

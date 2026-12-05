@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import runpy
 import shutil
 import stat
 import struct
@@ -20,7 +21,10 @@ import time
 import uuid
 
 APP = Path("/Volumes/ExhibitSSD/ExhibitOS-Backups/manager-validation-stable/ExhibitOS Manager Validation.app")
-BUNDLE_ID = "org.exhibitos.manager.validation"
+_identity = runpy.run_path(str(Path(__file__).with_name("manager_validation_identity.py")))
+BUNDLE_ID = _identity["VALIDATION_BUNDLE_ID"]
+require_validation_bundle_id = _identity["require_validation_bundle_id"]
+resolve_validation_bundle_id = _identity["resolve_validation_bundle_id"]
 CERT = "F5F459A256A6159A159F7E536963FFE7DDA5C0F0"
 TEAM = "W563ZQD9G6"
 SIGNER = "Apple Development: Jongho Jung (ANCRBTJGB7)"
@@ -161,9 +165,9 @@ def verify_profile(profile, bundle):
 def verify_bundle_binding(bundle, profile, pins):
     verify_profile(profile, bundle)
     info = bundle_info(bundle)
-    require(info.get("CFBundleIdentifier") == BUNDLE_ID
-            and info.get("CFBundleExecutable") == GUI.name,
-            f"Unexpected bundle identifier or executable. Prepare {BUNDLE_ID} with this launcher.")
+    require_validation_bundle_id(info.get("CFBundleIdentifier"), error=ValidationError)
+    require(info.get("CFBundleExecutable") == GUI.name,
+            f"Unexpected bundle executable. Prepare {BUNDLE_ID} with this launcher.")
     require(set((bundle / HELPER.parent).iterdir()) == {bundle / HELPER}
             and (bundle / HELPER).is_file() and (bundle / HELPER).resolve(strict=True) == bundle / HELPER,
             "Unexpected validation helper inventory. Prepare the fixed bundle with the reviewed native helper.")
@@ -639,7 +643,8 @@ def prepare(profile, pins, gui, helper, runtime, legal=None, inventory=None, sce
             info_path = candidate / INFO
             require_private_signing_file(candidate, INFO)
             info = bundle_info(candidate)
-            info.update(CFBundleIdentifier=BUNDLE_ID, CFBundleName="ExhibitOS Manager Validation",
+            require_validation_bundle_id(info.get("CFBundleIdentifier"), error=ValidationError)
+            info.update(CFBundleName="ExhibitOS Manager Validation",
                         CFBundleDisplayName="ExhibitOS Manager Validation", ExhibitOSValidationProfile=str(profile),
                         CFBundleExecutable=GUI.name, ExhibitOSValidationInputs=pins)
             if scene_capture_cli:
@@ -853,6 +858,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("prepare", "verify", "launch", "attach", "capture", "return-check", "publish-stage"))
     parser.add_argument("--app", type=Path, default=APP)
+    parser.add_argument("--validation-bundle-id")
     parser.add_argument("--profile", type=Path, required=True)
     for option in ("gui-sha", "helper-sha", "runtime-manifest-sha"):
         parser.add_argument("--" + option, required=True)
@@ -875,6 +881,7 @@ def main():
     parser.add_argument("--launch-receipt-sha", help="Publish-stage only: SHA-256 of the preceding fixed launch receipt.")
     args = parser.parse_args()
     try:
+        resolve_validation_bundle_id(args.validation_bundle_id)
         require(args.staging_root is None or args.action == "prepare", "--staging-root is prepare-only.")
         require(args.staged_app is None or (args.action == "prepare" and args.staging_root is not None),
                 "--staged-app requires prepare and its --staging-root.")
