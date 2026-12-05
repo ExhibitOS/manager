@@ -362,12 +362,17 @@ EXHIBITOS_NATIVE_TEST_HELPER=/absolute/path/to/target/debug/exhibitos-native swi
 
 ### Select the integrated baseline and affected build inputs
 
-Before scheduling a build, confirm that its integrated source contains the
-actual required functionality: normally use merged source, or an exact,
-explicitly checked validation feature set. Keep a complete compatible signed
-candidate and reuse clean integrated artifacts whose inputs and compatibility
-are established. Rebuild only affected source, generated or shared-contract
-inputs, and artifacts with changed dependent pins (for example Swift consuming
+Before scheduling a build, start from integrated Manager source and confirm
+that the target configuration includes all already integrated supported ordinary
+functionality, including Edit/Save, the existing same-session CLI/API, and
+supported export/Viewer. A task's minimal test feature set does not substitute
+for that baseline. Layer the scoped change and fixed validation identity onto
+it; apply workflow-specific writer and recovery restrictions in the active
+session rather than omitting normal features. Keep a complete compatible signed
+candidate and reuse clean integrated App, Helper and Runtime artifacts whose
+inputs and compatibility are established. Rebuild only affected source,
+generated or shared-contract inputs, and artifacts with changed dependent pins
+(for example Swift consuming
 an exact Helper hash). Widen the rebuild only when compatibility cannot be
 established. Reuse the existing signing, staging, publication and pin checks.
 This guidance does not add a separate build or execution gate.
