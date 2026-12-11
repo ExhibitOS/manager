@@ -100,6 +100,7 @@ public final class NativeOrdinaryBakeRun {
     private var completed = false
     private var verifiedViewerReceipt: NativeOrdinaryBakeWire.CompletedReceipt?
     private var viewerState = ViewerState.idle
+    private var viewerWritePermit: NativeOrdinaryBakeLifetime?
     private var jobId: UUID?
     private var originalOffer: NativeOrdinaryBakeWire.ObserverOffer?
     private var observerRetirement: NativeOrdinaryBakeObserverRetirement?
@@ -153,6 +154,12 @@ public final class NativeOrdinaryBakeRun {
 
     public func invalidate() {
         lifetime.invalidate()
+        viewerWritePermit?.invalidate()
+    }
+
+    public func revokeViewerWriteIfSessionChanged() {
+        guard let viewerWritePermit, !viewerSessionIsCurrent() else { return }
+        viewerWritePermit.invalidate()
     }
 
     public var holdsOriginalViewer: Bool {
@@ -167,6 +174,15 @@ public final class NativeOrdinaryBakeRun {
         }
     }
 
+    public var closableViewerID: String? {
+        guard case .reserved(let entry) = viewerState, viewerSessionIsCurrent() else { return nil }
+        return entry.id
+    }
+
+    public var verifiedViewerIsPresentable: Bool {
+        closableViewerID != nil && completedResultIsCurrent
+    }
+
     /// The caller arms this only for the mounted, physically returning Host
     /// Viewer route. Until then no ordinary UI action invokes this method.
     public func openVerifiedViewer(cutoff: ContinuousClock.Instant) async throws -> NativeStaticViewerEntry {
@@ -175,14 +191,16 @@ public final class NativeOrdinaryBakeRun {
               ContinuousClock.now < cutoff else { throw Self.held }
         try Task.checkCancellation()
         viewerState = .opening
-        let lifetime = NativeOrdinaryBakeLifetime(writeCutoff: cutoff)
+        let permit = NativeOrdinaryBakeLifetime(writeCutoff: cutoff)
+        viewerWritePermit = permit
+        defer { viewerWritePermit = nil }
         guard case .viewerOpened(let entry) = try await bridge.requestOrdinaryBakeViewer(
-            context, selector: selector, lifetime: lifetime, operation: .open
+            context, selector: selector, lifetime: permit, operation: .open
         ) else { throw Self.held }
         // An authenticated ID is retained even if this App can no longer
         // present it. A mute Open leaves .opening and supplies no Close ID.
         viewerState = .reserved(entry)
-        guard completedResultIsCurrent, viewerSessionIsCurrent(), matchesReturnedRoot(receipt),
+        guard permit.isCurrent, verifiedViewerIsPresentable, matchesReturnedRoot(receipt),
               entry.revisionSha256 == receipt.export.revisionSha256, !Task.isCancelled else { throw Self.held }
         return entry
     }
@@ -197,9 +215,11 @@ public final class NativeOrdinaryBakeRun {
         try Task.checkCancellation()
         let deadline = cutoff()
         guard ContinuousClock.now < deadline else { throw Self.held }
-        let lifetime = NativeOrdinaryBakeLifetime(writeCutoff: deadline)
+        let permit = NativeOrdinaryBakeLifetime(writeCutoff: deadline)
+        viewerWritePermit = permit
+        defer { viewerWritePermit = nil }
         guard case .viewerClosed = try await bridge.requestOrdinaryBakeViewer(
-            context, selector: selector, lifetime: lifetime, operation: .close(viewerId: entry.id)
+            context, selector: selector, lifetime: permit, operation: .close(viewerId: entry.id)
         ), viewerSessionIsCurrent() else { throw Self.held }
         viewerState = .idle
     }

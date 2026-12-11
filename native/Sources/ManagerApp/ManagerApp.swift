@@ -16,6 +16,7 @@ final class ManagerModel: ObservableObject {
     }
     @Published private(set) var native: NativeHostStatus? {
         didSet {
+            staticExport.revokeOrdinaryBakeViewerWriteIfSessionChanged()
             if !ready || oldValue?.runtime?.jobId != native?.runtime?.jobId
                 || oldValue?.configuration?.manifestSha256 != native?.configuration?.manifestSha256 {
                 exhibitions.invalidateCatalogThumbnailAuthority()

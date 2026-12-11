@@ -414,6 +414,7 @@ final class StaticExportModel: ObservableObject {
         }
         do {
             let entry = try await run.openVerifiedViewer(cutoff: cutoff)
+            guard run.verifiedViewerIsPresentable else { throw BridgeFailure("NATIVE_STATIC_VIEWER_UNAVAILABLE") }
             let presentation = NativeOrdinaryBakeViewerPresentation(entry: entry)
             retainedBakeViewerPresentation = presentation
             ordinaryBakeViewerPresentation = presentation
@@ -443,8 +444,25 @@ final class StaticExportModel: ObservableObject {
         } catch { failure = error as? BridgeFailure ?? BridgeFailure("NATIVE_STATIC_VIEWER_UNAVAILABLE") }
     }
 
+    var canCloseUnpresentedOrdinaryBakeViewer: Bool {
+        !openingViewer && !closingViewer && retainedBakeViewerPresentation == nil
+            && ordinaryBakeViewerOwner?.closableViewerID != nil
+    }
+
+    // The future Viewer action can close a returned Entry whose presentation
+    // was refused. An unconfirmed Open has no ID and remains held.
+    func closeUnpresentedOrdinaryBakeViewer() async {
+        guard canCloseUnpresentedOrdinaryBakeViewer, let id = ordinaryBakeViewerOwner?.closableViewerID else { return }
+        await closeOrdinaryBakeViewer(id: id)
+    }
+
     func invalidateOrdinaryBake() {
         ordinaryBakeOwner?.invalidate()
+        ordinaryBakeViewerOwner?.invalidate()
+    }
+
+    func revokeOrdinaryBakeViewerWriteIfSessionChanged() {
+        ordinaryBakeViewerOwner?.revokeViewerWriteIfSessionChanged()
     }
 
     func cancelAndWait() async -> Bool {
