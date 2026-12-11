@@ -10,6 +10,8 @@ pub mod ordinary_wire;
 mod ordinary_capture;
 #[path = "native_static_export_ordinary_stage.rs"]
 mod ordinary_stage;
+#[path = "native_static_export_ordinary_worker.rs"]
+mod ordinary_worker;
 #[path = "native_static_export_room_indirect.rs"]
 mod room_indirect;
 pub use room_indirect::{IndirectBake, RoomIndirect};
