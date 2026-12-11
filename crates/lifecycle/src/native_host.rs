@@ -10,7 +10,7 @@ use crate::{
     },
     native_installation::{Ports, Prepared},
     native_payload::Payload,
-    native_runtime::{Context, Session},
+    native_runtime::{Context, OrdinaryBakeCapability, Session},
 };
 #[cfg(all(feature = "workspace-v5-owner-validation", debug_assertions, target_os = "macos"))]
 #[path = "native_host_adoption_pair.rs"]
@@ -19,6 +19,8 @@ mod adoption_pair;
 pub use adoption_pair::AdoptionPair;
 #[path = "native_static_viewer.rs"]
 mod static_viewer;
+#[path = "native_host_ordinary_bake.rs"]
+mod ordinary_bake;
 
 use std::sync::{
     Arc, Mutex,
@@ -44,6 +46,8 @@ pub struct Status {
     pub backup: Option<super::installations::native_backup::Receipt>,
     pub restoration: Option<super::installations::native_maintenance::Restoration>,
     pub selected_oex: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) ordinary_bake: Option<OrdinaryBakeCapability>,
     pub oex_027_qualified: bool,
     pub oex_028_qualified: bool,
     pub oex_workspace_v6_qualified: bool,
@@ -173,6 +177,7 @@ pub struct Host {
     worker: Option<thread::JoinHandle<()>>,
     adoption: Option<crate::native_runtime::model_adoption::Operation>,
     exporter: super::installations::native_static_export::Exporter,
+    ordinary_bake: Option<ordinary_bake::Job>,
     static_viewer: Option<static_viewer::Viewer>,
     hoster: super::installations::native_hosting::Hoster,
 }
@@ -193,6 +198,7 @@ impl Host {
     pub fn new(controller: Arc<InstallationController>, resources: PathBuf) -> Self {
         Self {
             exporter: super::installations::native_static_export::Exporter::new(controller.clone()),
+            ordinary_bake: None,
             static_viewer: None,
             hoster: super::installations::native_hosting::Hoster::new(controller.clone()),
             controller,
@@ -445,6 +451,10 @@ impl Host {
         Ok(())
     }
     fn snapshot(&self) -> Result<Status> {
+        self.snapshot_with_selection(None)
+    }
+
+    fn snapshot_with_selection(&self, selected: Option<(&str, &Path)>) -> Result<Status> {
         let state = self
             .state
             .lock()
@@ -470,6 +480,20 @@ impl Host {
             backup: state.backup.clone(),
             restoration: state.restoration.clone(),
             selected_oex: state.selected_oex,
+            ordinary_bake: selected.and_then(|(token, root)| {
+                if state.busy
+                    || state.stop_requested
+                    || state.detail_closing
+                    || state.selected_oex
+                    || state.error.is_some()
+                    || state.root.as_deref() != Some(root)
+                {
+                    return None;
+                }
+                state.session.as_ref()?.ordinary_bake_capability(
+                    token, root, state.configuration.as_ref()?, state.runtime.as_ref()?,
+                )
+            }),
             oex_027_qualified: state.oex_027_qualified,
             oex_028_qualified: state.oex_028_qualified,
             oex_workspace_v6_qualified: selected_workspace_import == Some(crate::native_payload::WorkspaceImport::V6),
@@ -899,6 +923,7 @@ impl Host {
                                     session.start_cancellable_observing(&mut observe_phase)
                                 })
                             };
+                            session.qualify_ordinary_bake_ready(&token, started.as_ref().ok());
                             let requested = shared
                                 .lock()
                                 .map_err(|_| err("NATIVE_HOST_UNAVAILABLE"))?
@@ -1090,6 +1115,9 @@ impl Host {
         if !state.busy {
             let pending = self.controller.native_pending_restoration(token)?;
             let prepared = self.controller.with_current(token, |s| {
+                if s.root != root {
+                    return Err(err("INSTALLATION_SELECTION_CHANGED"));
+                }
                 match (s.native_prepared(), s.native_account_required()) {
                     (Ok(prepared), Ok(required)) => Ok((prepared, required)),
                     _ if pending.is_some() => Ok((None, false)),
@@ -1117,11 +1145,37 @@ impl Host {
         } else {
             drop(state);
         }
-        self.snapshot()
+        self.snapshot_with_selection(Some((token, &root)))
     }
     pub fn handle(&mut self, request: Request) -> Result<Value> {
         if request.version != 1 || request.id > 9_007_199_254_740_991 {
             return Err(err("NATIVE_PROTOCOL_INVALID"));
+        }
+        let competing_effect = match &request.command {
+            UiCommand::NativePrepare { selection_token, .. }
+            | UiCommand::NativeStart { selection_token, .. }
+            | UiCommand::NativeStop { selection_token }
+            | UiCommand::NativeBackup { selection_token, .. }
+            | UiCommand::NativeMaintenance { selection_token, .. }
+            | UiCommand::NativeAuthoringSession { selection_token }
+            | UiCommand::NativeModelAdoption { selection_token, .. }
+            | UiCommand::NativeHosting { selection_token, .. }
+            | UiCommand::NativeOexSelect { selection_token }
+            | UiCommand::NativeOexRun { selection_token }
+            | UiCommand::SaveDocumentState { selection_token, .. }
+            | UiCommand::SavePublicationState { selection_token, .. }
+            | UiCommand::SaveUploadState { selection_token, .. }
+            | UiCommand::SaveOEXImportState { selection_token, .. }
+            | UiCommand::StaticExport { selection_token, .. }
+            | UiCommand::StaticExportCancel { selection_token }
+            | UiCommand::StaticViewerOpen { selection_token, .. } => Some(selection_token),
+            _ => None,
+        };
+        if let Some(token) = competing_effect
+            && (self.ordinary_bake.as_ref().is_some_and(|job| !job.retired())
+                || self.exporter.ordinary_bake_held(token)?)
+        {
+            return Err(err("NATIVE_STATIC_STOP_PENDING"));
         }
         if self.private_exb_maintenance {
             use super::installations::native_maintenance::Input;
@@ -1204,6 +1258,18 @@ impl Host {
             _ => false,
         };
         if detail_fenced { return Err(err("NATIVE_STATIC_DETAIL_BUSY")); }
+        let request = Request {
+            command: match request.command {
+                UiCommand::StaticExport { selection_token, export } if export.ordinary_bake.is_some() => {
+                    return self.start_ordinary_bake(&selection_token, export);
+                }
+                UiCommand::OrdinaryBakeFollowup { selection_token, followup } => {
+                    return self.follow_ordinary_bake(&selection_token, followup);
+                }
+                command => command,
+            },
+            ..request
+        };
         let (selected_busy, selected_import_busy) = {
             let state = self.state.lock().map_err(|_| err("NATIVE_HOST_UNAVAILABLE"))?;
             (state.selected_oex && state.busy, state.selected_oex && state.busy && state.operation == "importing_oex")
@@ -1556,6 +1622,9 @@ impl Host {
                     .map_err(|_| err("STATE_INVALID"));
             }
             UiCommand::StaticViewerOpen { selection_token, job_id } => {
+                if self.ordinary_bake.as_ref().is_some_and(|job| job.matches_job(job_id)) {
+                    return self.open_ordinary_bake_viewer(selection_token, job_id);
+                }
                 let root = self.selected(selection_token)?;
                 {
                     let state = self.state.lock().map_err(|_| err("NATIVE_HOST_UNAVAILABLE"))?;
@@ -1573,6 +1642,9 @@ impl Host {
                 return serde_json::to_value(entry).map_err(|_| err("STATE_INVALID"));
             }
             UiCommand::StaticViewerClose { selection_token, viewer_id } => {
+                if self.ordinary_bake.as_ref().is_some_and(|job| job.routes_viewer_close(viewer_id)) {
+                    return self.close_ordinary_bake_viewer(selection_token, viewer_id);
+                }
                 self.selected(selection_token)?;
                 if self.static_viewer.as_ref().is_some_and(|viewer| viewer.matches(viewer_id)) {
                     self.close_static_viewer()?;
@@ -1774,11 +1846,12 @@ impl Host {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+        let ordinary_child_returned = self.ordinary_bake.as_mut().is_none_or(ordinary_bake::Job::shutdown);
         if let Ok(mut state) = self.state.lock()
             && let Some(session) = state.session.take()
         {
             drop(state);
-            if detail_child_returned {
+            if detail_child_returned && ordinary_child_returned {
                 drop(session);
             } else {
                 // The durable detail record still holds the reservation.

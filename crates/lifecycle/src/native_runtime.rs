@@ -2,7 +2,11 @@
 //! Owned PostgreSQL/Node lifecycle for a prepared native installation. No shell,
 //! container engine, PATH lookup, PID adoption, or destructive recovery.
 use super::*;
-use super::{native_installation::Ports, native_payload::{Payload, WorkspaceFurnishingCatalog}};
+use super::{
+    native_installation::{Ports, Prepared},
+    native_payload::{Payload, WorkspaceFurnishingCatalog},
+};
+use crate::installations::native_static_export::ordinary_wire::{Kind as OrdinaryBakeKind, canonical_id};
 #[cfg(all(feature = "workspace-v5-owner-validation", debug_assertions, target_os = "macos"))]
 use crate::native_payload::{Catalog45StartupRecovery, FurnishingTransition};
 #[path = "native_runtime_oex_worker.rs"] mod oex_worker;
@@ -42,6 +46,10 @@ pub fn selected_oex_format_v7_validation(resources: &Path, input_fd: i32, cancel
 #[path = "native_runtime_oex_materializer_protocol.rs"] mod oex_materializer_protocol;
 #[path = "native_runtime_oex_materializer.rs"] mod oex_materializer;
 #[path = "native_runtime_owner_channel.rs"] mod owner_channel;
+#[path = "native_runtime_ordinary_bake_proof.rs"] mod ordinary_bake_proof;
+#[path = "native_runtime_ordinary_bake_http.rs"] mod ordinary_bake_http;
+pub(crate) use ordinary_bake_http::AuthorityReply as OrdinaryBakeAuthorityReply;
+pub(crate) use ordinary_bake_proof::{Job as OrdinaryBakeAuthorityJob, Settlement as OrdinaryBakeAuthoritySettlement};
 #[cfg(all(feature = "workspace-v5-owner-validation", debug_assertions, target_os = "macos"))]
 #[path = "native_runtime_thumbnail_preview_trace.rs"] pub(crate) mod thumbnail_preview_trace;
 #[cfg(all(feature = "workspace-v5-owner-validation", debug_assertions))]
@@ -469,6 +477,105 @@ pub struct Context {
     pub exits: BTreeMap<String, i32>,
     pub log_truncated: bool,
 }
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OrdinaryBakeCapability {
+    kind: OrdinaryBakeKind,
+    runtime_generation: String,
+    runtime_manifest_sha256: String,
+}
+
+struct OrdinaryBakeReady {
+    capability: OrdinaryBakeCapability,
+    selection_token: String,
+    tenant_id: String,
+    ports: Ports,
+    node_pid: u32,
+    postgres_pid: u32,
+}
+
+impl OrdinaryBakeReady {
+    fn project(
+        &self,
+        token: &str,
+        configured: &Prepared,
+        runtime: &Context,
+    ) -> Option<OrdinaryBakeCapability> {
+        (self.selection_token == token
+            && configured.kind == "personal"
+            && configured.tenant_id == self.tenant_id
+            && configured.manifest_sha256 == self.capability.runtime_manifest_sha256
+            && configured.ports == self.ports
+            && runtime.ports == self.ports
+            && runtime.job_id.as_deref() == Some(self.capability.runtime_generation.as_str())
+            && runtime.state == "ready"
+            && runtime.readiness.ready
+            && runtime.error_code.is_none()
+            && runtime.failure_code.is_none()
+            && runtime.node_pid == Some(self.node_pid)
+            && runtime.postgres_pid == Some(self.postgres_pid)
+            && runtime.auxiliary_pid.is_none())
+        .then(|| self.capability.clone())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn ordinary_bake_ready_status_projects_only_the_original_scope() {
+    let generation = "22222222-2222-4222-8222-222222222222";
+    let manifest = "a".repeat(64);
+    let proof = OrdinaryBakeReady {
+        capability: OrdinaryBakeCapability {
+            kind: OrdinaryBakeKind::OrdinaryStaticShadowV1,
+            runtime_generation: generation.into(),
+            runtime_manifest_sha256: manifest.clone(),
+        },
+        selection_token: "original-token".into(),
+        tenant_id: "original-tenant".into(),
+        ports: Ports::default(),
+        node_pid: 123,
+        postgres_pid: 456,
+    };
+    let configured = Prepared {
+        kind: "personal".into(),
+        tenant_id: proof.tenant_id.clone(),
+        subject: String::new(),
+        ports: proof.ports,
+        manifest_sha256: manifest.clone(),
+    };
+    let runtime = Context {
+        format: 1,
+        job_id: Some(generation.into()),
+        state: "ready".into(),
+        ports: proof.ports,
+        readiness: Readiness { ready: true, ..Default::default() },
+        error_code: None,
+        failure_code: None,
+        postgres_pid: Some(proof.postgres_pid),
+        node_pid: Some(proof.node_pid),
+        auxiliary_pid: None,
+        exits: BTreeMap::new(),
+        log_truncated: false,
+    };
+    let projected = proof.project("original-token", &configured, &runtime).unwrap();
+    assert_eq!(serde_json::to_value(projected).unwrap(), serde_json::json!({
+        "kind": "ordinary-static-shadow-v1",
+        "runtimeGeneration": generation,
+        "runtimeManifestSha256": manifest,
+    }));
+    assert!(proof.project("replacement-token", &configured, &runtime).is_none());
+    let mut changed_config = configured.clone();
+    changed_config.manifest_sha256 = "b".repeat(64);
+    assert!(proof.project("original-token", &changed_config, &runtime).is_none());
+    let mut replacement = runtime.clone();
+    replacement.job_id = Some("33333333-3333-4333-8333-333333333333".into());
+    assert!(proof.project("original-token", &configured, &replacement).is_none());
+    let mut unready = runtime;
+    unready.readiness.ready = false;
+    assert!(proof.project("original-token", &configured, &unready).is_none());
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Current {
@@ -1263,6 +1370,7 @@ pub struct Session {
     service: LifecycleService,
     observation_root: crate::maintenance_source::DirectoryPin,
     payload: Arc<Payload>,
+    ordinary_bake_ready: Option<OrdinaryBakeReady>,
     ports: Ports,
     environment: Environment,
     transition_fence: Option<String>,
@@ -1811,6 +1919,7 @@ impl Session {
             service: LifecycleService::bound_existing(service.root.clone())?,
             observation_root: crate::maintenance_source::DirectoryPin::open(&service.root)?,
             payload,
+            ordinary_bake_ready: None,
             ports,
             environment,
             transition_fence,
@@ -2449,6 +2558,126 @@ impl Session {
             session_token: &authority.session_token,
             csrf_token: &authority.csrf_token,
         })
+    }
+
+    pub(crate) fn check_ordinary_bake_session(&mut self, generation: &str) -> Result<()> {
+        let unavailable = || err("NATIVE_ORDINARY_BAKE_UNAVAILABLE");
+        if self.job_id.as_deref() != Some(generation) || self.state != "ready" || !self.readiness.ready
+            || self.oex_upload_selection_started || self.selected_furnishing_import() || self.auxiliary.is_some()
+        {
+            return Err(unavailable());
+        }
+        let binding = self.active_furnishing_binding().ok_or_else(unavailable)?;
+        let owner = self.local_authority.as_ref().ok_or_else(unavailable)?;
+        let identity = self.service.personal_identity()?;
+        if !matches!(binding.admission_kind, Admission::FreshEmpty | Admission::CleanReopen)
+            || binding.restore.is_some() || !binding.interrupted_claim_generations.is_empty()
+            || binding.payload_manifest_sha256 != self.payload.context().manifest_sha256
+            || binding.source_commit != self.payload.context().source_commit
+            || binding.producer_sha256 != self.payload.producer_sha256()
+            || (&binding.owner.workspace_id, &binding.owner.tenant_id, &binding.owner.principal_id)
+                != (&owner.workspace_id, &owner.tenant_id, &owner.principal_id)
+            || (&owner.workspace_id, &owner.tenant_id, &owner.principal_id) != (&identity.0, &identity.1, &identity.2)
+            || owner.owner_uid != binding.owner.owner_uid || owner.owner_uid != unsafe { libc::geteuid() }
+        {
+            return Err(unavailable());
+        }
+        self.check_workspace_furnishing_channel()?;
+        self.payload.check_ordinary_bake_runtime()?;
+        self.check_workspace_furnishing_channel()
+    }
+
+    pub(crate) fn ordinary_bake_resources(
+        &mut self,
+        generation: &str,
+    ) -> Result<crate::native_payload::OrdinaryBakeResources> {
+        self.check_ordinary_bake_session(generation)?;
+        self.payload.ordinary_bake_resources()
+    }
+
+    /// Called once by the Start worker while it owns this Session.
+    pub(crate) fn qualify_ordinary_bake_ready(&mut self, token: &str, observed: Option<&Context>) {
+        self.ordinary_bake_ready = None;
+        if !self.payload.is_elected_ordinary_bake_release()
+            || self.normal_oex_selected
+            || self.cancelled()
+        {
+            return;
+        }
+        let Some(runtime) = observed else { return };
+        let (Some(generation), Some(node_pid), Some(postgres_pid)) = (
+            runtime.job_id.as_deref(), runtime.node_pid, runtime.postgres_pid,
+        ) else { return };
+        if !canonical_id(generation) || node_pid == 0 || postgres_pid == 0 {
+            return;
+        }
+        // Reuse effect-time owner and byte checks outside the Host mutex.
+        // Failure leaves this optional presentation capability absent.
+        let Ok(resources) = self.ordinary_bake_resources(generation) else { return };
+        let Some(owner) = self.local_authority.as_ref() else { return };
+        self.ordinary_bake_ready = Some(OrdinaryBakeReady {
+            capability: OrdinaryBakeCapability {
+                kind: OrdinaryBakeKind::OrdinaryStaticShadowV1,
+                runtime_generation: generation.into(),
+                runtime_manifest_sha256: resources.manifest_sha256,
+            },
+            selection_token: token.into(),
+            tenant_id: owner.tenant_id.clone(),
+            ports: self.ports,
+            node_pid,
+            postgres_pid,
+        });
+    }
+
+    /// Only in-memory comparisons are allowed on the status path.
+    pub(crate) fn ordinary_bake_capability(
+        &self,
+        token: &str,
+        root: &Path,
+        configured: &Prepared,
+        runtime: &Context,
+    ) -> Option<OrdinaryBakeCapability> {
+        let proof = self.ordinary_bake_ready.as_ref()?;
+        if self.service.root != root
+            || self.job_id.as_deref() != Some(proof.capability.runtime_generation.as_str())
+            || self.normal_oex_selected
+            || self.oex_upload_selection_started
+            || self.cancelled()
+            || self.guard.is_none()
+            || self.owner_channel.is_none()
+            || self.furnishing_writer_lifetime.is_none()
+        {
+            return None;
+        }
+        proof.project(token, configured, runtime)
+    }
+
+    pub(crate) fn check_ordinary_viewer_session(&mut self, generation: &str, manifest: &str) -> Result<()> {
+        if self.payload.context().manifest_sha256 != manifest {
+            return Err(err("NATIVE_STATIC_VIEWER_RECEIPT_INVALID"));
+        }
+        self.check_ordinary_bake_session(generation)
+    }
+
+    /// Call from the exact selected bake job, with a matching saved-document
+    /// CAS checked by its owner. No captured raster or Worker has this authority.
+    pub(crate) fn ordinary_bake_authority(&mut self, generation: &str, job: &OrdinaryBakeAuthorityJob<'_>,
+        settlement: Option<OrdinaryBakeAuthoritySettlement<'_>>, turn: Instant, cancelled: &AtomicBool) -> Result<OrdinaryBakeAuthorityReply> {
+        let phase = ordinary_bake_http::PhaseDeadline::new(turn, job.expires_at_ms)?;
+        phase.time_left(cancelled)?;
+        self.check_ordinary_bake_session(generation)?;
+        phase.time_left(cancelled)?;
+        let owner = self.local_authority.as_ref().ok_or_else(|| err("NATIVE_ORDINARY_BAKE_UNAVAILABLE"))?;
+        let runtime = self.payload.context();
+        let scope = ordinary_bake_proof::Scope { workspace: &owner.workspace_id, tenant: &owner.tenant_id,
+            principal: &owner.principal_id, generation, runtime_manifest: &runtime.manifest_sha256 };
+        let proof = self.owner_channel.as_mut().ok_or_else(|| err("NATIVE_ORDINARY_BAKE_UNAVAILABLE"))?
+            .ordinary_bake_proof(&scope, job, settlement)?;
+        let reply = ordinary_bake_http::request(self.ports.web, owner, &scope, job, settlement, &proof, &phase, cancelled);
+        phase.time_left(cancelled)?;
+        self.check_ordinary_bake_session(generation)?;
+        phase.time_left(cancelled)?;
+        reply
     }
     pub(crate) fn confirm_saved_head_publication(&mut self, head: &crate::installations::native_static_export::SavedHead,
                                                 publication: &str) -> Result<()> {

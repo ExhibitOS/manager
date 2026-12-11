@@ -14,7 +14,7 @@ aes-gcm = "=0.10.3"
 serde = { version = "1.0.228", features = ["derive"] }
 # Durable native requests must retain the same f64 bits across helper reads,
 # including Foundation's expanded decimal spelling and the shortest JSON form.
-serde_json = { version = "1.0.145", features = ["float_roundtrip"] }
+serde_json = { version = "1.0.145", features = ["float_roundtrip", "raw_value"] }
 sha2 = "0.10.9"
 fs2 = "0.4.3"
 flate2 = "=1.1.10"

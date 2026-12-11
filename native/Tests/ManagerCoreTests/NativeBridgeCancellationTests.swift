@@ -45,6 +45,44 @@ final class NativeBridgeCancellationTests: XCTestCase {
         XCTAssertEqual(next.step, .prepare) // ID2 must receive ID2, not a stale reply.
         try await bridge.close()
     }
+    func testRevokedViewerPermitCannotWriteWhileQueuedBehindOriginalReply() async throws {
+        let (root, profile, bridge) = try fixture()
+        let release = profile.appendingPathComponent("release")
+        defer {
+            try? Data().write(to: release)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let original = Task { try await bridge.presentation() }
+        let end = ContinuousClock.now.advanced(by: .seconds(5))
+        let entered = profile.appendingPathComponent("entered")
+        while !FileManager.default.fileExists(atPath: entered.path), ContinuousClock.now < end {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: entered.path))
+
+        let context = Context(selectionToken: "fixture-token", activeId: "fixture-installation", installations: [])
+        let selector = NativeOrdinaryBakeSelector(attemptId: UUID(), runtimeGeneration: UUID(), jobId: UUID())
+        let permit = NativeOrdinaryBakeLifetime(writeCutoff: ContinuousClock.now.advanced(by: .seconds(10)))
+        let queued = Task {
+            try await bridge.requestOrdinaryBakeViewer(context, selector: selector, lifetime: permit, operation: .open)
+        }
+        await Task.yield()
+        permit.invalidate()
+        try Data().write(to: release)
+
+        let first = try await original.value
+        XCTAssertEqual(first.step, .prepare)
+        do {
+            _ = try await queued.value
+            XCTFail("The revoked Viewer request must fail before its first byte")
+        } catch let failure as BridgeFailure {
+            XCTAssertEqual(failure.code, "NATIVE_STATIC_STOP_PENDING")
+        }
+        let next = try await bridge.presentation()
+        XCTAssertEqual(next.step, .prepare) // The original pipe still allocates the next numbered request.
+        try await bridge.close()
+    }
+
     func testAlreadyCancelledViewDoesNotSendAFrameOrTerminateHelper() async throws {
         let (root, profile, bridge) = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }

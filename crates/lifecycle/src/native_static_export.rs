@@ -4,6 +4,24 @@
 use super::*;
 #[path = "native_static_export_diagnostics.rs"]
 mod diagnostics;
+#[path = "native_static_export_ordinary_wire.rs"]
+pub mod ordinary_wire;
+#[path = "native_static_export_ordinary_capture.rs"]
+mod ordinary_capture;
+#[path = "native_static_export_ordinary_stage.rs"]
+mod ordinary_stage;
+#[path = "native_static_export_ordinary_worker.rs"]
+mod ordinary_worker;
+#[path = "native_static_export_ordinary_job.rs"]
+mod ordinary_job;
+#[path = "native_static_export_ordinary_descriptor.rs"]
+mod ordinary_descriptor;
+#[path = "native_static_export_ordinary_output.rs"]
+pub(crate) mod ordinary_output;
+#[path = "native_static_export_ordinary_active.rs"]
+mod ordinary_active;
+#[path = "native_static_export_ordinary_run.rs"]
+pub(crate) mod ordinary_run;
 #[path = "native_static_export_room_indirect.rs"]
 mod room_indirect;
 pub use room_indirect::{IndirectBake, RoomIndirect};
@@ -119,6 +137,8 @@ pub struct Input {
     pub room_indirect: Option<RoomIndirect>,
     #[serde(default, deserialize_with = "read_detail_mode")]
     pub detail_mode: Option<DetailMode>,
+    #[serde(default, deserialize_with = "ordinary_wire::present")]
+    pub(crate) ordinary_bake: Option<ordinary_wire::Start>,
     output_parent_identity: Option<DirectoryIdentity>,
     saved_head: Option<SavedHead>,
     #[serde(skip)]
@@ -148,7 +168,17 @@ impl ProtectedDocument {
     }
 }
 impl Input {
+    pub(crate) fn checked_ordinary_start(&self) -> bool {
+        self.ordinary_bake.as_ref().is_some_and(ordinary_wire::Start::valid)
+            && !self.private_editor && self.room_indirect.is_none() && self.detail_mode.is_none()
+            && self.output_parent_identity.is_some()
+            && self.saved_head.as_ref().is_some_and(|head| !head.isolated())
+    }
+
     fn check_saved_head_mode(&self) -> Result<()> {
+        if self.ordinary_bake.is_some() {
+            return Err(err("NATIVE_ORDINARY_BAKE_UNAVAILABLE"));
+        }
         let Some(head) = &self.saved_head else {
             return if self.room_indirect.is_some() {
                 Err(err("NATIVE_SAVED_HEAD_EXPORT_UNAVAILABLE"))
@@ -175,6 +205,33 @@ impl Input {
 }
 impl SavedHead {
     pub(crate) fn isolated(&self) -> bool { self.protected_document.is_some() }
+
+    fn ordinary_bake_authority_job<'a>(&'a self, document: &super::native_document::DocumentState,
+        publication: &'a str, job: &'a str, expires_at_ms: u64) -> Result<crate::native_runtime::OrdinaryBakeAuthorityJob<'a>> {
+        let changed = || err("NATIVE_DOCUMENT_STATE_CHANGED");
+        if self.isolated() || document.pending.is_some() || document.revision != self.revision
+            || document.etag.as_deref() != Some(self.etag.as_str()) || document.saved_edit_version != Some(self.edit_version)
+            || !document.draft.as_ref().is_some_and(|draft| {
+                super::native_document::draft_id(draft) == Some(self.exhibition_id.as_str())
+                    && draft["editVersion"].as_u64() == Some(self.edit_version)
+            })
+        {
+            return Err(changed());
+        }
+        // The local DocumentState revision is its own CAS witness. Only the
+        // authoritative quoted Studio ETag encodes the Server row revision.
+        let (revision, etag_sha256) = self.etag.strip_prefix("\"studio-r")
+            .and_then(|etag| etag.strip_suffix('"')).and_then(|etag| etag.split_once('-')).ok_or_else(changed)?;
+        let saved_revision = revision.parse::<u64>().ok()
+            .filter(|value| (1..=i32::MAX as u64).contains(value) && value.to_string() == revision)
+            .filter(|_| hash_valid(etag_sha256)).ok_or_else(changed)?;
+        Ok(crate::native_runtime::OrdinaryBakeAuthorityJob {
+            exhibition: &self.exhibition_id, job, request: &self.request_id, publication,
+            revision: &self.revision_sha256, if_match: &self.etag, saved_draft: &self.exhibition_id,
+            saved_revision, saved_edit_version: self.edit_version, expires_at_ms,
+        })
+    }
+
     pub(crate) fn isolated_runtime_allowed(&self, manifest: &str) -> bool {
         !self.isolated() || isolated_saved_head_runtime_allowed(manifest)
     }
@@ -291,7 +348,7 @@ struct Manifest {
     index_sha256: String,
     files: Vec<ManifestFile>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct ManifestFile {
     path: String,
@@ -554,6 +611,13 @@ fn export_manifest(status: &Status, raw: &[u8]) -> Result<Manifest> {
         || !hash_valid(&manifest.index_sha256)
         || manifest.files.is_empty()
         || manifest.files.len() >= 20_000
+        // The ordinary receipt does not attest private shadow companions.
+        || manifest.files.iter().any(|file| {
+            file.path
+                .split('/')
+                .next()
+                .is_some_and(|root| root.eq_ignore_ascii_case("local-static-shadow"))
+        })
     {
         return Err(bad());
     }
@@ -960,6 +1024,12 @@ impl DetailStage {
     fn create(status: &Status) -> Result<Self> {
         let parent_path = status.output.parent().ok_or_else(bad)?;
         let parent = DirectoryPin::open(parent_path)?;
+        Self::create_in_parent(status, parent)
+    }
+
+    fn create_in_parent(status: &Status, parent: DirectoryPin) -> Result<Self> {
+        let parent_path = status.output.parent().ok_or_else(bad)?;
+        parent.check_path(parent_path)?;
         let parent_file = parent.try_clone_file()?;
         let wrapper_name = format!(".exhibitos-detail-{}", status.job_id);
         let wrapper = create_detail_directory(&parent_file, OsStr::new(&wrapper_name))?;
@@ -1295,6 +1365,16 @@ fn verify_detail_stage(
     expected_manifest: &str,
     check: &impl Fn() -> Result<()>,
 ) -> Result<(Receipt, DetailTree)> {
+    verify_detail_stage_with(stage, journal, expected_manifest, check, |raw| export_manifest(&journal.status, raw))
+}
+
+fn verify_detail_stage_with(
+    stage: &DetailStage,
+    journal: &DetailJournal,
+    expected_manifest: &str,
+    check: &impl Fn() -> Result<()>,
+    parse_manifest: impl FnOnce(&[u8]) -> Result<Manifest>,
+) -> Result<(Receipt, DetailTree)> {
     check()?;
     stage.check(journal)?;
     let root = DetailStamp::held(&stage.directory)?;
@@ -1314,7 +1394,7 @@ fn verify_detail_stage(
         return Err(bad());
     }
     stamp.check_named(&stage.directory, manifest_name)?;
-    let manifest = export_manifest(&journal.status, &raw)?;
+    let manifest = parse_manifest(&raw)?;
     let mut verifier = DetailVerifier {
         root,
         manifest: stamp,
@@ -1557,7 +1637,7 @@ fn check_detail(deadline: Instant, cancel: &AtomicBool) -> Result<()> {
     Ok(())
 }
 // A reused group is conservatively still present. Never signal a reopened group.
-fn owned_child_group_absent(group: u32) -> bool {
+pub(crate) fn owned_child_group_absent(group: u32) -> bool {
     let Ok(group) = libc::pid_t::try_from(group) else {
         return false;
     };
@@ -2188,6 +2268,9 @@ impl Exporter {
     }
     pub(crate) fn detail_held(&self, token: &str) -> Result<bool> {
         Ok(self.controller.read_detail_journal(token)?.is_some())
+    }
+    pub(crate) fn ordinary_bake_held(&self, token: &str) -> Result<bool> {
+        ordinary_active::held(&self.controller, token)
     }
     pub(crate) fn stop_detail_child(&mut self, token: Option<&str>) -> Result<()> {
         let Some(token) = token.map(str::to_owned).or_else(|| self.detail_token.clone()) else {
@@ -2991,6 +3074,32 @@ mod detail_tests {
             cleanup: None,
         };
         (root, stage, journal)
+    }
+
+    #[test]
+    fn legacy_manifest_cannot_claim_private_shadow_members() {
+        let (root, _, journal) = stage_fixture();
+        let status = &journal.status;
+        let manifest = |path| {
+            serde_json::to_vec(&serde_json::json!({
+                "format": "exhibitos-static-publication-v1",
+                "publicationId": status.publication_id,
+                "revisionSha256": status.revision_sha256,
+                "indexSha256": "a".repeat(64),
+                "files": [{ "path": path, "bytes": 1, "sha256": "c".repeat(64) }],
+            }))
+            .unwrap()
+        };
+        assert!(export_manifest(status, &manifest("index.html")).is_ok());
+        assert!(export_manifest(status, &manifest("assets/local-static-shadow.js")).is_ok());
+        for path in [
+            "local-static-shadow",
+            "local-static-shadow/descriptor.json",
+            "LOCAL-STATIC-SHADOW/resource.bin",
+        ] {
+            assert!(export_manifest(status, &manifest(path)).is_err(), "{path}");
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
