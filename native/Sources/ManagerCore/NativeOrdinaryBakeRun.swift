@@ -23,6 +23,25 @@ public final class NativeOrdinaryBakeRun {
         }
     }
 
+    private enum CaptureReturn {
+        case observerRetired(base: String)
+        case rasterCredit(base: String, index: Int, offset: Int)
+        case captureReturned(base: String)
+
+        func accepts(_ reply: NativeOrdinaryBakeWire.CaptureReply) -> Bool {
+            switch (self, reply) {
+            case (.observerRetired(let base), .observerRetired(let returned)):
+                return base == returned
+            case (.rasterCredit(let base, let index, let offset), .rasterCredit(let returned, let row, let next, _)):
+                return base == returned && index == row && offset == next
+            case (.captureReturned(let base), .captureReturned(let returned)):
+                return base == returned
+            default:
+                return false
+            }
+        }
+    }
+
     private let bridge: NativeBridge
     private let context: Context
     private let document: NativeDocumentState
@@ -44,6 +63,7 @@ public final class NativeOrdinaryBakeRun {
     private var localView: NativeOrdinaryBakeView?
     private var roster: [Raster] = []
     private var rasterCredit: NativeOrdinaryBakeWire.CaptureReply?
+    private var pendingCaptureReturn: CaptureReturn?
     private var outstandingChunk: (index: Int, offset: Int, end: Int)?
 
     public init(bridge: NativeBridge, context: Context, runtime: NativeHostStatus, document: NativeDocumentState,
@@ -130,11 +150,12 @@ public final class NativeOrdinaryBakeRun {
             roster.append(Raster(slot: slot, sha256: raster.digest, data: raster.bytes))
         }
 
-        guard case .observerRetired(let base) = try await capture(
-            .retireObserver(baseManifestSHA256: offer.baseManifestSHA256)
-        ), base == offer.baseManifestSHA256 else { throw Self.held }
-        let first = try await capture(.settled(baseManifestSHA256: base, source: plan.source,
-                                               plan: plan.projection, captures: roster.map(\.metadata)))
+        let base = offer.baseManifestSHA256
+        _ = try await mutateCapture(.retireObserver(baseManifestSHA256: base), expecting: .observerRetired(base: base))
+        let first = try await mutateCapture(
+            .settled(baseManifestSHA256: base, source: plan.source, plan: plan.projection, captures: roster.map(\.metadata)),
+            expecting: .rasterCredit(base: base, index: 0, offset: 0)
+        )
         try await sendRasters(first: first, base: base)
         let result = try await awaitReceipt(offer: offer)
         returned = true
@@ -167,6 +188,20 @@ public final class NativeOrdinaryBakeRun {
         let reply = try await bridge.exchangeOrdinaryBakeCapture(context, selector: selector, lifetime: lifetime,
                                                                  capture: operation)
         try requireCurrent()
+        return reply
+    }
+
+    private func mutateCapture(_ operation: NativeOrdinaryBakeWire.Capture,
+                               expecting expected: CaptureReturn) async throws -> NativeOrdinaryBakeWire.CaptureReply {
+        guard pendingCaptureReturn == nil else { throw Self.held }
+        pendingCaptureReturn = expected
+        var reply = try await capture(operation)
+        while case .pending = reply {
+            try await Task.sleep(for: .milliseconds(200))
+            reply = try await capture(.offer)
+        }
+        guard expected.accepts(reply) else { throw Self.held }
+        pendingCaptureReturn = nil
         return reply
     }
 
@@ -251,8 +286,18 @@ public final class NativeOrdinaryBakeRun {
                       replyBase == base, replyIndex == index, replyOffset == offset else { throw Self.held }
                 let end = offset + min(count - offset, maxBytes)
                 let chunk = roster[index].data.subdata(in: offset..<end)
+                let expected: CaptureReturn
+                if end < count {
+                    expected = .rasterCredit(base: base, index: index, offset: end)
+                } else if index + 1 < roster.count {
+                    expected = .rasterCredit(base: base, index: index + 1, offset: 0)
+                } else {
+                    expected = .captureReturned(base: base)
+                }
                 outstandingChunk = (index, offset, end)
-                rasterCredit = try await capture(.rasterChunk(baseManifestSHA256: base, index: index, offset: offset, data: chunk))
+                rasterCredit = try await mutateCapture(
+                    .rasterChunk(baseManifestSHA256: base, index: index, offset: offset, data: chunk), expecting: expected
+                )
                 outstandingChunk = nil
                 offset = end
             }
