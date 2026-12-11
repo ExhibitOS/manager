@@ -133,6 +133,8 @@ final class NativeOrdinaryBakeLifetime: @unchecked Sendable {
         lock.withLock { valid = false }
     }
 
+    var isCurrent: Bool { lock.withLock { valid } }
+
     func writeBefore(_ deadline: ContinuousClock.Instant, _ write: () -> Int) throws -> Int {
         try lock.withLock {
             guard valid else { throw BridgeFailure("NATIVE_STATIC_STOP_PENDING") }

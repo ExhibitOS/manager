@@ -1,0 +1,299 @@
+// SPDX-License-Identifier: Apache-2.0
+import Darwin
+import Foundation
+
+/// One original App owner. The caller retains this object (and therefore the
+/// original actor) whenever the operation cannot positively return.
+@MainActor
+public final class NativeOrdinaryBakeRun {
+    public enum Disposition: Sendable {
+        case notAllocated
+        case completed(NativeStaticExportReceipt)
+    }
+
+    private struct Raster {
+        let slot: NativeOrdinaryBakeView.Slot
+        let sha256: String
+        var data: Data
+
+        var metadata: DocumentValue {
+            .object(["quality": .string(slot.quality), "light": .string(slot.light),
+                     "width": .integer(Int64(slot.width)), "height": .integer(Int64(slot.height)),
+                     "sha256": .string(sha256), "bytes": .integer(Int64(data.count))])
+        }
+    }
+
+    private let bridge: NativeBridge
+    private let context: Context
+    private let document: NativeDocumentState
+    private let publication: NativePublication
+    private let savedHead: DocumentValue
+    private let output: URL
+    private let parent: FileHandle
+    private let parentIdentity: (device: dev_t, inode: ino_t)
+    private let manifest: String
+    private let attemptId = UUID()
+    private let generation: UUID
+    private let lifetime: NativeOrdinaryBakeLifetime
+    private let current: @MainActor () -> Bool
+
+    private var spent = false
+    private var returned = false
+    private var jobId: UUID?
+    private var originalOffer: NativeOrdinaryBakeWire.ObserverOffer?
+    private var localView: NativeOrdinaryBakeView?
+    private var roster: [Raster] = []
+    private var rasterCredit: NativeOrdinaryBakeWire.CaptureReply?
+    private var outstandingChunk: (index: Int, offset: Int, end: Int)?
+
+    public init(bridge: NativeBridge, context: Context, runtime: NativeHostStatus, document: NativeDocumentState,
+                completed: NativePublicationCompleted, output: URL, cutoff: ContinuousClock.Instant,
+                current: @escaping @MainActor () -> Bool) throws {
+        guard runtime.selectedOex != true, runtime.configuration?.kind == "personal", !runtime.busy,
+              runtime.runtime?.state == "ready", runtime.runtime?.readiness.ready == true,
+              let id = runtime.runtime?.jobId, NativeOrdinaryBakeSelector.isCanonicalID(id),
+              let generation = UUID(uuidString: id), let manifest = runtime.configuration?.manifestSha256,
+              NativeOrdinaryBakeWire.isSHA256(manifest), let draft = document.draft, let etag = document.etag,
+              completed.sourceExhibitionId == draft.id, completed.sourceEtag == etag,
+              completed.publication.status == "published", current(),
+              output.isFileURL, !["", ".", ".."].contains(output.lastPathComponent),
+              output.deletingLastPathComponent().resolvingSymlinksInPath().path == output.deletingLastPathComponent().path
+        else { throw Self.held }
+        let savedHead = try NativeSavedHeadExportComparison.head(
+            current: document, protecting: nil, requestId: completed.publishRequestId,
+            revisionSHA256: completed.publication.revisionSha256
+        )
+        let parentPath = output.deletingLastPathComponent().path
+        let fd = Darwin.open(parentPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw Self.held }
+        let parent = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_ino > 0 else { throw Self.held }
+        self.bridge = bridge
+        self.context = context
+        self.document = document
+        publication = completed.publication
+        self.savedHead = savedHead
+        self.output = output
+        self.parent = parent
+        parentIdentity = (info.st_dev, info.st_ino)
+        self.manifest = manifest
+        self.generation = generation
+        lifetime = NativeOrdinaryBakeLifetime(writeCutoff: cutoff)
+        self.current = current
+    }
+
+    public var holdsOriginalOwner: Bool { spent && !returned }
+
+    public func invalidate() {
+        lifetime.invalidate()
+    }
+
+    public func perform() async throws -> Disposition {
+        guard !spent else { throw Self.held }
+        try requireCurrent()
+        spent = true
+        defer {
+            if returned {
+                for index in roster.indices {
+                    let count = roster[index].data.count
+                    roster[index].data.resetBytes(in: 0..<count)
+                }
+                roster.removeAll()
+                originalOffer = nil
+            }
+        }
+        let started = try await bridge.startOrdinaryBake(
+            context, selector: selector, lifetime: lifetime, publicationId: publication.publicationId, output: output,
+            outputParentIdentity: parentIdentity, savedHead: savedHead
+        )
+        try requireCurrent()
+        switch started {
+        case .notAllocated:
+            returned = true
+            return .notAllocated
+        case .admitted(let status, _) where status.running:
+            try matchStatus(status)
+            guard let job = UUID(uuidString: status.jobId) else { throw Self.held }
+            jobId = job
+        default:
+            throw Self.held
+        }
+
+        let offer = try await awaitOffer()
+        originalOffer = offer
+        let local = try await readView(offer: offer)
+        let plan = try qualifyPlan(worker: offer, local: local)
+        for slot in plan.slots {
+            let raster = try await readView(offer: offer, slot: slot)
+            guard raster.bytes.count == 4 * slot.width * slot.height else { throw Self.held }
+            roster.append(Raster(slot: slot, sha256: raster.digest, data: raster.bytes))
+        }
+
+        guard case .observerRetired(let base) = try await capture(
+            .retireObserver(baseManifestSHA256: offer.baseManifestSHA256)
+        ), base == offer.baseManifestSHA256 else { throw Self.held }
+        let first = try await capture(.settled(baseManifestSHA256: base, source: plan.source,
+                                               plan: plan.projection, captures: roster.map(\.metadata)))
+        try await sendRasters(first: first, base: base)
+        let result = try await awaitReceipt(offer: offer)
+        returned = true
+        return .completed(result)
+    }
+
+    private var selector: NativeOrdinaryBakeSelector {
+        NativeOrdinaryBakeSelector(attemptId: attemptId, runtimeGeneration: generation, jobId: jobId)
+    }
+
+    private static var held: BridgeFailure { BridgeFailure("NATIVE_STATIC_STOP_PENDING") }
+
+    private func requireCurrent() throws {
+        try Task.checkCancellation()
+        guard current(), lifetime.isCurrent, ContinuousClock.now < lifetime.writeCutoff else {
+            lifetime.invalidate()
+            throw Self.held
+        }
+    }
+
+    private func matchStatus(_ status: NativeStaticExportStatus) throws {
+        guard status.workspaceId == document.workspaceId, status.tenantId == document.tenantId,
+              status.principalId == document.principalId, status.publicationId == publication.publicationId,
+              status.revisionSha256 == publication.revisionSha256, status.output == output.path,
+              jobId.map({ status.jobId == $0.uuidString.lowercased() }) ?? true else { throw Self.held }
+    }
+
+    private func capture(_ operation: NativeOrdinaryBakeWire.Capture) async throws -> NativeOrdinaryBakeWire.CaptureReply {
+        try requireCurrent()
+        let reply = try await bridge.exchangeOrdinaryBakeCapture(context, selector: selector, lifetime: lifetime,
+                                                                 capture: operation)
+        try requireCurrent()
+        return reply
+    }
+
+    private func awaitOffer() async throws -> NativeOrdinaryBakeWire.ObserverOffer {
+        while true {
+            switch try await capture(.offer) {
+            case .pending:
+                try await Task.sleep(for: .milliseconds(150))
+            case .observe(let offer):
+                guard offer.source.publicationId == publication.publicationId,
+                      offer.source.revisionSHA256 == publication.revisionSha256 else { throw Self.held }
+                return offer
+            default:
+                throw Self.held
+            }
+        }
+    }
+
+    private func readView(offer: NativeOrdinaryBakeWire.ObserverOffer, slot: NativeOrdinaryBakeView.Slot? = nil)
+        async throws -> NativeOrdinaryBakeView.Returned {
+        try requireCurrent()
+        guard localView == nil else { throw Self.held }
+        let view = NativeOrdinaryBakeView(offer: offer, lifetime: lifetime, slot: slot) { [weak self] in
+            self?.current() == true
+        }
+        localView = view
+        defer { if view.retired { localView = nil } }
+        let proof = try await view.readAndRetire()
+        try requireCurrent()
+        guard view.retired, localView === view else { throw Self.held }
+        return proof
+    }
+
+    private func qualifyPlan(worker: NativeOrdinaryBakeWire.ObserverOffer, local: NativeOrdinaryBakeView.Returned)
+        throws -> (projection: DocumentValue, source: DocumentValue, slots: [NativeOrdinaryBakeView.Slot]) {
+        let raw = try NativeOrdinaryBakeWire.readPlan(local.bytes.base64EncodedString(), bytes: local.bytes.count,
+                                                       sha256: local.digest)
+        let decoder = JSONDecoder()
+        let localPlan = try decoder.decode(DocumentValue.self, from: raw)
+        let workerPlan = try decoder.decode(DocumentValue.self, from: worker.plan)
+        let projectionKeys = ["baseManifestSha256", "inventory", "inventorySha256", "projectionPolicySha256", "sampling"]
+        let fields = try NativeOrdinaryBakeWire.object(localPlan, keys: Set(projectionKeys + ["receiverNormals", "captures"]))
+        let projection = DocumentValue.object(fields.filter { projectionKeys.contains($0.key) })
+        guard case .object(let workerFields) = workerPlan, projectionKeys.allSatisfy({ workerFields[$0] != nil }),
+              projection == .object(workerFields.filter { projectionKeys.contains($0.key) }),
+              localPlan["baseManifestSha256"].string == worker.baseManifestSHA256,
+              let rows = localPlan["sampling"].items, let captures = localPlan["captures"].items,
+              (1...64).contains(rows.count), rows.count == captures.count else { throw Self.held }
+        _ = try NativeOrdinaryBakeWire.digest(fields["inventorySha256"])
+        _ = try NativeOrdinaryBakeWire.digest(fields["projectionPolicySha256"])
+        let source = localPlan["inventory"]["source"]
+        guard try NativeOrdinaryBakeWire.Source(source) == worker.source else { throw Self.held }
+        let slots = try zip(rows, captures).map { row, capture in
+            _ = try NativeOrdinaryBakeWire.object(capture, keys: ["baseManifestSha256", "roles", "artwork", "nonblocking", "depth"])
+            let depth = capture["depth"]
+            guard let quality = row["quality"].string, ["compact", "detailed"].contains(quality),
+                  let light = row["light"].string, (1...200).contains(light.utf16.count),
+                  capture["baseManifestSha256"] == localPlan["baseManifestSha256"],
+                  depth["source"] == source, depth["quality"].string == quality, depth["spot"]["key"].string == light,
+                  let width = row["width"].integer, let height = row["height"].integer,
+                  width == (quality == "compact" ? 256 : 512), height == width,
+                  depth["limits"]["width"].integer == width, depth["limits"]["height"].integer == height
+            else { throw Self.held }
+            let bytes = try JSONEncoder().encode(capture)
+            guard bytes.count <= NativeOrdinaryBakeWire.planLimit else { throw Self.held }
+            return NativeOrdinaryBakeView.Slot(quality: quality, light: light, width: Int(width), height: Int(height),
+                                               planJSON: String(decoding: bytes, as: UTF8.self))
+        }
+        guard Set(slots.map { [$0.quality, $0.light] }).count == slots.count,
+              slots.reduce(0, { $0 + 4 * $1.width * $1.height }) <= 100 * 1024 * 1024 else { throw Self.held }
+        return (projection, source, slots)
+    }
+
+    private func sendRasters(first: NativeOrdinaryBakeWire.CaptureReply, base: String) async throws {
+        rasterCredit = first
+        for index in roster.indices {
+            let count = roster[index].data.count
+            var offset = 0
+            while offset < count {
+                guard outstandingChunk == nil,
+                      case .some(.rasterCredit(let replyBase, let replyIndex, let replyOffset, let maxBytes)) = rasterCredit,
+                      replyBase == base, replyIndex == index, replyOffset == offset else { throw Self.held }
+                let end = offset + min(count - offset, maxBytes)
+                let chunk = roster[index].data.subdata(in: offset..<end)
+                outstandingChunk = (index, offset, end)
+                rasterCredit = try await capture(.rasterChunk(baseManifestSHA256: base, index: index, offset: offset, data: chunk))
+                outstandingChunk = nil
+                offset = end
+            }
+        }
+        guard case .some(.captureReturned(let replyBase)) = rasterCredit, replyBase == base else { throw Self.held }
+    }
+
+    private func awaitReceipt(offer: NativeOrdinaryBakeWire.ObserverOffer) async throws -> NativeStaticExportReceipt {
+        while true {
+            try requireCurrent()
+            let reply = try await bridge.ordinaryBakeStatus(context, selector: selector, lifetime: lifetime)
+            try requireCurrent()
+            switch reply {
+            case .admitted(let status, _) where status.running:
+                try matchStatus(status)
+                try await Task.sleep(for: .milliseconds(250))
+            case .completed(let status, let receipt):
+                try matchStatus(status)
+                guard originalOffer?.baseManifestSHA256 == offer.baseManifestSHA256,
+                      receipt.runtimeManifestSHA256 == manifest, receipt.baseManifestSHA256 == offer.baseManifestSHA256,
+                      receipt.export.manifestSha256 != offer.baseManifestSHA256, receipt.bodySHA256 == offer.source.bodySHA256, receipt.export.indexSha256 == offer.source.indexSHA256,
+                      matchesReturnedRoot(receipt) else { throw Self.held }
+                return receipt.export
+            default:
+                throw Self.held
+            }
+        }
+    }
+
+    private func matchesReturnedRoot(_ receipt: NativeOrdinaryBakeWire.CompletedReceipt) -> Bool {
+        let path = output.deletingLastPathComponent().path
+        var namedParent = stat()
+        guard lstat(path, &namedParent) == 0, namedParent.st_dev == parentIdentity.device,
+              namedParent.st_ino == parentIdentity.inode else { return false }
+        let name = output.lastPathComponent
+        let fd = openat(parent.fileDescriptor, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        defer { Darwin.close(fd) }
+        var held = stat(), named = stat()
+        return fstat(fd, &held) == 0 && fstatat(parent.fileDescriptor, name, &named, AT_SYMLINK_NOFOLLOW) == 0
+            && held.st_dev == named.st_dev && held.st_ino == named.st_ino && named.st_mode & S_IFMT == S_IFDIR
+            && UInt64(bitPattern: Int64(held.st_dev)) == receipt.rootDevice && UInt64(held.st_ino) == receipt.rootInode
+    }
+}

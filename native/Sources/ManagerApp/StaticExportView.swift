@@ -65,13 +65,19 @@ final class StaticExportModel: ObservableObject {
     @Published private var viewerReservation: (id: String, binding: ExportBinding, close: (String) async throws -> Void)?
     private var closingViewer = false
     @Published private var draining = false
+    @Published private var ordinaryBakeOwner: NativeOrdinaryBakeRun?
+    @Published private(set) var ordinaryBakeReceipt: NativeStaticExportReceipt?
+    var retainsOrdinaryBake: Bool { ordinaryBakeOwner != nil }
     @Published private var pendingStart: StartAttempt?
     private var exportBinding: ExportBinding?
     private var nativeStartInFlight = false
     @Published private(set) var readingExportStatus = false
     @Published private(set) var cancellingExport = false
     var exportStatusUnconfirmed: Bool { (pendingStart != nil && !starting) || status?.hasUnconfirmedCommit == true }
-    var hasUnsettledExport: Bool { starting || running || pendingStart != nil || status?.hasUnconfirmedCommit == true || cancellingExport || draining }
+    var hasUnsettledExport: Bool {
+        starting || running || pendingStart != nil || status?.hasUnconfirmedCommit == true || cancellingExport || draining
+            || retainsOrdinaryBake
+    }
     var settledStatus: NativeStaticExportStatus? {
         guard !hasUnsettledExport, let binding = exportBinding, isCurrent(binding) else { return nil }
         return status
@@ -314,8 +320,30 @@ final class StaticExportModel: ObservableObject {
             if running && !draining { follow() }
         } catch { failure = error as? BridgeFailure ?? BridgeFailure("NATIVE_STATIC_EXPORT_FAILED") }
     }
+    func performOrdinaryBake(_ run: NativeOrdinaryBakeRun) async {
+        guard canChooseExport, ordinaryBakeOwner == nil else { return }
+        ordinaryBakeOwner = run
+        ordinaryBakeReceipt = nil
+        status = nil
+        exportBinding = nil
+        failure = nil
+        do {
+            switch try await run.perform() {
+            case .notAllocated: break
+            case .completed(let receipt): ordinaryBakeReceipt = receipt
+            }
+        } catch {
+            failure = error as? BridgeFailure ?? BridgeFailure("NATIVE_STATIC_STOP_PENDING")
+        }
+        if !run.holdsOriginalOwner { ordinaryBakeOwner = nil }
+    }
+
+    func invalidateOrdinaryBake() {
+        ordinaryBakeOwner?.invalidate()
+    }
+
     func cancelAndWait() async -> Bool {
-        guard !draining else { return false }
+        guard !draining, !retainsOrdinaryBake else { return false }
         draining = true
         defer {
             draining = false
