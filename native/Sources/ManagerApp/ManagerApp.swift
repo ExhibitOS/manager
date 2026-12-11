@@ -102,12 +102,14 @@ final class ManagerModel: ObservableObject {
         }
         @MainActor
         func revalidate(context: () -> Context?, status: () async throws -> NativeHostStatus,
-                        current: () -> Bool) async throws {
+                        requireOrdinaryBake: Bool = false, current: () -> Bool) async throws {
             let before = try await status()
-            guard current(), matches(context: context(), status: before) else { throw BridgeFailure("NATIVE_OEX_SESSION_BOUND") }
+            guard current(), matches(context: context(), status: before),
+                  !requireOrdinaryBake || before.supportsOrdinaryBake else { throw BridgeFailure("NATIVE_OEX_SESSION_BOUND") }
             let verified = try await api.verifyRetainedSession(session)
             let after = try await status()
-            guard current(), verified == session, matches(context: context(), status: after) else { throw BridgeFailure("NATIVE_OEX_SESSION_BOUND") }
+            guard current(), verified == session, matches(context: context(), status: after),
+                  !requireOrdinaryBake || after.supportsOrdinaryBake else { throw BridgeFailure("NATIVE_OEX_SESSION_BOUND") }
         }
     }
     @Published private(set) var authoringHealthPending = false
@@ -517,7 +519,8 @@ final class ManagerModel: ObservableObject {
         await hosting.connect(read: { try await bridge.hostingStatus(context) }, inspect: { try await bridge.hostingReview(context) }, accounts: { token in try await bridge.hostingAccounts(context, token: token) }, deploy: { token, account, review, rights, cost in try await bridge.deployStatic(context, token: token, accountId: account, review: review, rightsConfirmed: rights, costConfirmed: cost) }, reconcile: { token in try await bridge.reconcileHosting(context, token: token) }, cancel: { try await bridge.cancelHosting(context) })
     }
     func bakeCurrentStaticPublication(to output: URL, cutoff: ContinuousClock.Instant) async {
-        guard let bridge, let context, let native, let authoring = retainedAuthoring, !authoring.selectedOex,
+        guard let bridge, let context, let native, native.supportsOrdinaryBake,
+              let authoring = retainedAuthoring, !authoring.selectedOex,
               authoring.matches(context: context, status: native), let document = exhibitions.state,
               let completed = publication.state?.completed, publication.completedMatches(completed, source: exhibitions),
               let owner = publication.staticExportOwner(source: exhibitions), staticExport.canChooseExport,
@@ -539,7 +542,7 @@ final class ManagerModel: ObservableObject {
         }
         do {
             try await authoring.revalidate(context: { self.context }, status: { try await bridge.nativeStatus(context) },
-                                           current: isCurrent)
+                                           requireOrdinaryBake: true, current: isCurrent)
             guard isCurrent(), !pollingStatus, !connectedAuthoringRequestInFlight,
                   !presentationPending, model.canChooseExport else { return }
             let run = try NativeOrdinaryBakeRun(bridge: bridge, context: context, runtime: native, document: document,

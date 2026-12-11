@@ -104,6 +104,23 @@ public struct NativeHostStatus: Decodable, Sendable {
     public let hayesOriginalReady: Bool?
     public let hayesReceipt: NativeHayesReceipt?
     let thumbnailPreviewTrace: DocumentValue?
+    private let ordinaryBake: DocumentValue?
+
+    public var supportsOrdinaryBake: Bool {
+        guard !busy, operation != "activating_restore", selectedOex != true,
+              errorCode == nil, configuration?.kind == "personal",
+              let runtime, runtime.state == "ready", runtime.readiness.ready,
+              runtime.errorCode == nil, runtime.failureCode == nil,
+              let generation = runtime.jobId, NativeOrdinaryBakeSelector.isCanonicalID(generation),
+              let manifest = configuration?.manifestSha256, NativeOrdinaryBakeWire.isSHA256(manifest),
+              case .object(let fields)? = ordinaryBake,
+              Set(fields.keys) == ["kind", "runtimeGeneration", "runtimeManifestSha256"]
+        else { return false }
+        return fields["kind"] == .string(NativeOrdinaryBakeSelector.mode)
+            && fields["runtimeGeneration"] == .string(generation)
+            && fields["runtimeManifestSha256"] == .string(manifest)
+    }
+
     public var needsShutdown: Bool { busy || runtime?.hasOwnedProcesses == true }
 }
 public struct LocalAuthoringSession: Decodable, Sendable {
@@ -571,7 +588,13 @@ public actor NativeBridge {
         if let error = object["error"] as? [String: Any] {
             throw BridgeFailure(error["code"] as? String ?? "NATIVE_PROTOCOL_INVALID")
         }
-        guard let result = object["result"] else { throw BridgeFailure("NATIVE_PROTOCOL_INVALID") }
+        guard var result = object["result"] else { throw BridgeFailure("NATIVE_PROTOCOL_INVALID") }
+        if var status = result as? [String: Any], status["ordinaryBake"] != nil {
+            if command != "native_status" || (try? NativeOrdinaryBakeWire.replyEnvelope(response, id: sequence)) == nil {
+                status.removeValue(forKey: "ordinaryBake")
+                result = status
+            }
+        }
         let decoded = try JSONDecoder().decode(T.self, from: JSONSerialization.data(withJSONObject: result, options: .fragmentsAllowed))
         #if DEBUG
         if traceStartup, let status = decoded as? NativeHostStatus {

@@ -69,8 +69,7 @@ public final class NativeOrdinaryBakeRun {
     public init(bridge: NativeBridge, context: Context, runtime: NativeHostStatus, document: NativeDocumentState,
                 completed: NativePublicationCompleted, output: URL, cutoff: ContinuousClock.Instant,
                 current: @escaping @MainActor () -> Bool) throws {
-        guard runtime.selectedOex != true, runtime.configuration?.kind == "personal", !runtime.busy,
-              runtime.runtime?.state == "ready", runtime.runtime?.readiness.ready == true,
+        guard runtime.supportsOrdinaryBake,
               let id = runtime.runtime?.jobId, NativeOrdinaryBakeSelector.isCanonicalID(id),
               let generation = UUID(uuidString: id), let manifest = runtime.configuration?.manifestSha256,
               NativeOrdinaryBakeWire.isSHA256(manifest), let draft = document.draft, let etag = document.etag,
