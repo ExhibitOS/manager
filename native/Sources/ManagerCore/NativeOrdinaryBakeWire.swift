@@ -82,8 +82,20 @@ enum NativeOrdinaryBakeWire {
     static func readPlan(_ base64: String, bytes: Int, sha256: String) throws -> Data {
         guard bytes > 0, bytes <= planLimit, isSHA256(sha256), base64.utf8.count == ((bytes + 2) / 3) * 4,
               let data = Data(base64Encoded: base64), data.count == bytes, data.base64EncodedString() == base64,
-              SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == sha256 else { throw protocolFailure }
+              SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == sha256,
+              let text = String(data: data, encoding: .utf8),
+              LocalAuthoringRequest.uniqueKeys(text, maximumDepth: 64, checkedObjectDepth: 64),
+              try JSONSerialization.jsonObject(with: data) is [String: Any] else { throw protocolFailure }
         return data
+    }
+
+    static func validObserverCookie(_ value: String) -> Bool {
+        guard value.utf8.count == 43,
+              value.utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0)
+                  || (48...57).contains($0) || $0 == 45 || $0 == 95 }) else { return false }
+        let base64 = value.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/") + "="
+        guard let decoded = Data(base64Encoded: base64), decoded.count == 32 else { return false }
+        return decoded.base64EncodedString() == base64
     }
 
     static func json<T: Encodable>(_ value: T) throws -> [String: Any] {
@@ -202,8 +214,7 @@ extension NativeOrdinaryBakeWire {
                 guard let text = fields["origin"]?.string, let components = URLComponents(string: text),
                       let port = components.port, (1...65535).contains(port), text == "http://127.0.0.1:\(port)",
                       let origin = components.url, let cookie = fields["cookie"]?.string,
-                      (1...4096).contains(cookie.utf8.count),
-                      cookie.utf8.allSatisfy({ (32...126).contains($0) }),
+                      NativeOrdinaryBakeWire.validObserverCookie(cookie),
                       let base64 = fields["planBase64"]?.string else { throw NativeOrdinaryBakeWire.protocolFailure }
                 let sha = try NativeOrdinaryBakeWire.digest(fields["planSha256"])
                 let count = try NativeOrdinaryBakeWire.integer(fields["planBytes"], in: 1...NativeOrdinaryBakeWire.planLimit)

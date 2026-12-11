@@ -711,6 +711,10 @@ extension NativeBridge {
             }
             guard !line.damaged else { throw NativeOrdinaryBakeWire.protocolFailure }
             reply = try readOrdinaryBakeReply(line, until: deadline)
+            guard ContinuousClock.now < line.lifetime.drainCutoff else {
+                line.damaged = true
+                throw BridgeFailure("NATIVE_TIMEOUT")
+            }
         } catch {
             if line.written == 0, !line.damaged {
                 sequence -= 1
@@ -722,8 +726,7 @@ extension NativeBridge {
         }
 
         if let error = reply["error"] as? [String: String], let code = error["code"] {
-            ordinaryBakeLine = nil
-            line.erase()
+            releaseOrdinaryBakeLine(line)
             throw BridgeFailure(code)
         }
         do {
@@ -736,14 +739,21 @@ extension NativeBridge {
             } else {
                 typed = .status(try NativeOrdinaryBakeWire.StatusReply(bytes, selector: line.selector))
             }
-            ordinaryBakeLine = nil
-            line.erase()
+            guard ContinuousClock.now < line.lifetime.drainCutoff else { throw BridgeFailure("NATIVE_TIMEOUT") }
+            releaseOrdinaryBakeLine(line)
             return typed
         } catch {
             line.damaged = true
             line.erase()
             throw BridgeFailure("NATIVE_STATIC_STOP_PENDING")
         }
+    }
+
+    private func releaseOrdinaryBakeLine(_ line: OrdinaryBakeLine) {
+        buffered.resetBytes(in: buffered.startIndex..<buffered.endIndex)
+        buffered.removeAll(keepingCapacity: true)
+        line.erase()
+        ordinaryBakeLine = nil
     }
 
     private func writeOrdinaryBakeSuffix(_ line: OrdinaryBakeLine, until deadline: ContinuousClock.Instant) throws {
@@ -790,14 +800,12 @@ extension NativeBridge {
             }
             buffered.append(contentsOf: bytes.prefix(count))
         }
+        guard ContinuousClock.now < deadline else { throw BridgeFailure("NATIVE_TIMEOUT") }
         do {
             guard !line.damaged, buffered.last == 10,
                   buffered.firstIndex(of: 10) == buffered.index(before: buffered.endIndex)
             else { throw NativeOrdinaryBakeWire.protocolFailure }
-            let reply = try NativeOrdinaryBakeWire.replyEnvelope(buffered.dropLast(), id: line.id)
-            buffered.resetBytes(in: buffered.startIndex..<buffered.endIndex)
-            buffered.removeAll(keepingCapacity: true)
-            return reply
+            return try NativeOrdinaryBakeWire.replyEnvelope(buffered.dropLast(), id: line.id)
         } catch {
             line.damaged = true
             throw error
@@ -810,7 +818,10 @@ extension NativeBridge {
             var descriptor = pollfd(fd: fd, events: events, revents: 0)
             let ready = Darwin.poll(&descriptor, 1, 25)
             if ready < 0 && errno == EINTR { continue }
-            if ready > 0 && descriptor.revents & events != 0 { return }
+            if ready > 0 && descriptor.revents & events != 0 {
+                guard ContinuousClock.now < deadline else { throw BridgeFailure("NATIVE_TIMEOUT") }
+                return
+            }
             if ready == 0 { continue }
             line.damaged = true
             throw NativeOrdinaryBakeWire.protocolFailure

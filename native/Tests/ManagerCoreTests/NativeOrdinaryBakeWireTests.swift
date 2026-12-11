@@ -22,13 +22,32 @@ final class NativeOrdinaryBakeWireTests: XCTestCase {
         XCTAssertEqual(line, Data((expected + "\n").utf8))
     }
 
-    func testPlanBytesMustMatchCanonicalBase64LengthAndSHA256() throws {
-        let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        XCTAssertEqual(try NativeOrdinaryBakeWire.readPlan("YWJj", bytes: 3, sha256: digest), Data("abc".utf8))
-        XCTAssertThrowsError(try NativeOrdinaryBakeWire.readPlan("YWJj", bytes: 2, sha256: digest))
-        XCTAssertThrowsError(try NativeOrdinaryBakeWire.readPlan("YWJk", bytes: 3, sha256: digest))
-        XCTAssertThrowsError(try NativeOrdinaryBakeWire.readPlan("YWJj\n", bytes: 3, sha256: digest))
-        XCTAssertThrowsError(try NativeOrdinaryBakeWire.readPlan("YWJj", bytes: NativeOrdinaryBakeWire.planLimit + 1, sha256: digest))
+    func testPlanBytesMustMatchCanonicalBase64LengthSHA256AndUniqueJSON() throws {
+        let digest = "e398848a61f020158676ca16bba062c68140e4d068a39df12497f477a20c4f73"
+        let base64 = "eyJmaXh0dXJlIjoxfQ=="
+        XCTAssertEqual(try NativeOrdinaryBakeWire.readPlan(base64, bytes: 13, sha256: digest),
+                       Data(#"{"fixture":1}"#.utf8))
+        XCTAssertThrowsError(try NativeOrdinaryBakeWire.readPlan(base64, bytes: 12, sha256: digest))
+        XCTAssertThrowsError(try NativeOrdinaryBakeWire.readPlan(base64, bytes: 13, sha256: String(repeating: "a", count: 64)))
+        XCTAssertThrowsError(try NativeOrdinaryBakeWire.readPlan(base64 + "\n", bytes: 13, sha256: digest))
+        XCTAssertThrowsError(try NativeOrdinaryBakeWire.readPlan(base64, bytes: NativeOrdinaryBakeWire.planLimit + 1,
+                                                                sha256: digest))
+        let duplicate = "eyJzbG90cyI6W3sibGlnaHQiOjEsImxpXHUwMDY3aHQiOjJ9XX0="
+        XCTAssertThrowsError(try NativeOrdinaryBakeWire.readPlan(
+            duplicate, bytes: 38, sha256: "448fbc22d5d931103f7319fb0ad37c84acaa09d195f105fdd0f5b34ff4d5eaa6"
+        ))
+        XCTAssertThrowsError(try NativeOrdinaryBakeWire.readPlan(
+            "W10=", bytes: 2, sha256: "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        ))
+    }
+
+    func testObserverCookieMustBeCanonicalBase64URLOf32Bytes() {
+        let token = String(repeating: "A", count: 43)
+        XCTAssertTrue(NativeOrdinaryBakeWire.validObserverCookie(token))
+        XCTAssertFalse(NativeOrdinaryBakeWire.validObserverCookie(token + "="))
+        XCTAssertFalse(NativeOrdinaryBakeWire.validObserverCookie(String(token.dropLast()) + "B"))
+        XCTAssertFalse(NativeOrdinaryBakeWire.validObserverCookie(String(token.dropLast()) + "/"))
+        XCTAssertFalse(NativeOrdinaryBakeWire.validObserverCookie("exhibitos_shadow_observer=" + token))
     }
 
     func testChunkAndCompleteLineBudgetsAreIndependent() throws {
