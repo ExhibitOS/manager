@@ -118,14 +118,11 @@ impl Binding {
             }
             let mut projections = Vec::new();
             for value in variant["projections"].as_array().ok_or_else(bad)? {
-                let mut projection = value.as_object().ok_or_else(bad)?.clone();
-                let light = projection
-                    .get("light")
-                    .and_then(Value::as_str)
-                    .ok_or_else(bad)?;
+                let light = value.get("light").and_then(Value::as_str).ok_or_else(bad)?;
                 let (key, sha, bytes) = captures
                     .remove(&(expected_quality, light))
                     .ok_or_else(bad)?;
+                let mut projection = value.as_object().ok_or_else(bad)?.clone();
                 if projection.get("key").and_then(Value::as_str) != Some(key)
                     || projection
                         .insert("resource".into(), json!({"sha256":sha,"bytes":bytes}))
