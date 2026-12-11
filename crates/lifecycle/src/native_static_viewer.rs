@@ -2,7 +2,7 @@
 //! One private, read-only loopback reader owned by the native host.
 use super::*;
 use crate::{
-    installations::native_static_export::{Receipt, Status, verify_output},
+    installations::native_static_export::{Receipt, Status, ordinary_output::Completed, verify_output},
     native_payload::Payload,
 };
 use std::{
@@ -53,6 +53,27 @@ impl Viewer {
             return Err(invalid());
         }
 
+        Self::launch(payload, receipt, None)
+    }
+
+    pub(super) fn open_ordinary(
+        payload: &Payload,
+        controller: &InstallationController,
+        token: &str,
+        completed: &Completed,
+        job_id: &str,
+        current: &impl Fn() -> Result<()>,
+    ) -> Result<(Self, Entry)> {
+        current()?;
+        payload.check_ordinary_bake_runtime()?;
+        let runtime = payload.context();
+        let (receipt, shadow) = completed.viewer_input(controller, token, job_id, &runtime.manifest_sha256, current)?;
+        let opened = Self::launch(payload, receipt, Some(shadow))?;
+        current()?;
+        Ok(opened)
+    }
+
+    fn launch(payload: &Payload, receipt: &Receipt, shadow: Option<Value>) -> Result<(Self, Entry)> {
         let reader = payload.static_publication_reader()?;
         let id = Uuid::new_v4().to_string();
         let secret = Uuid::new_v4().simple().to_string();
@@ -74,11 +95,11 @@ impl Viewer {
             child,
         };
         let input = viewer.child.stdin.as_mut().ok_or_else(unavailable)?;
-        serde_json::to_writer(
-            &mut *input,
-            &serde_json::json!({"receipt":receipt, "secret":secret}),
-        )
-        .map_err(|_| unavailable())?;
+        let mut startup = serde_json::json!({"receipt":receipt, "secret":secret});
+        if let Some(shadow) = shadow {
+            startup.as_object_mut().ok_or_else(unavailable)?.insert("ordinaryShadow".into(), shadow);
+        }
+        serde_json::to_writer(&mut *input, &startup).map_err(|_| unavailable())?;
         input.write_all(b"\n").map_err(|_| unavailable())?;
         let output = viewer.child.stdout.take().ok_or_else(unavailable)?;
         let (send, receive) = mpsc::channel();

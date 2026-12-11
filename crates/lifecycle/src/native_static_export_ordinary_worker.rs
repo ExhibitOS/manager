@@ -49,6 +49,59 @@ pub(super) trait Owner {
     ) -> Result<()>;
 }
 
+/// This value can only leave the original Worker exchange after READY, EOF,
+/// successful reaping, group return and rejoining the verified stage.
+pub(super) struct Returned {
+    receipt: Receipt,
+    tree: DetailTree,
+    source: Source,
+    status: super::Status,
+    parent: DirectoryIdentity,
+    wrapper: DirectoryIdentity,
+    stage: DirectoryIdentity,
+    runtime_generation: String,
+    runtime_manifest: String,
+    child_group: u32,
+}
+
+impl Returned {
+    pub(super) fn into_promotion(
+        self,
+        journal: &DetailJournal,
+        selector: &super::ordinary_wire::Selector,
+    ) -> Result<super::ordinary_output::Promotion> {
+        if selector.job_id.as_deref() != Some(self.status.job_id.as_str())
+            || selector.runtime_generation != self.runtime_generation
+            || !selector.valid(true)
+            || journal.status != self.status
+            || journal.runtime_generation != self.runtime_generation
+            || journal.parent != self.parent
+            || journal.wrapper != self.wrapper
+            || journal.stage != self.stage
+            || journal.manifest_sha256.as_deref() != Some(self.receipt.manifest_sha256.as_str())
+            || journal.child_group != Some(self.child_group)
+            || journal.cleanup.is_some()
+            || journal.status.output_parent_identity != Some(journal.parent)
+            || journal.status.output != self.receipt.output
+            || journal.status.publication_id != self.source.publication_id
+            || journal.status.revision_sha256 != self.source.revision_sha256
+            || journal.status.private_editor
+            || journal.status.room_indirect.is_some()
+            || journal.status.room_indirect_binding.is_some()
+        {
+            return Err(bad());
+        }
+        Ok(super::ordinary_output::Promotion::from_returned(
+            self.receipt,
+            self.tree,
+            self.source,
+            self.runtime_manifest,
+            selector.clone(),
+            journal,
+        ))
+    }
+}
+
 pub(super) fn exchange(
     child: &mut Child,
     stage: &DetailStage,
@@ -57,7 +110,7 @@ pub(super) fn exchange(
     owner: &mut impl Owner,
     deadline: Instant,
     check: &impl Fn() -> Result<()>,
-) -> Result<(Receipt, DetailTree)> {
+) -> Result<Returned> {
     if journal.status.job_id != start.job_id
         || journal.runtime_generation != start.runtime_generation
         || journal.status.workspace_id != start.workspace_id
@@ -259,7 +312,18 @@ pub(super) fn exchange(
     }
     tree.recheck(&stage.directory, check)?;
     stage.check(journal)?;
-    Ok((receipt, tree))
+    Ok(Returned {
+        receipt,
+        tree,
+        source: base.source,
+        status: journal.status.clone(),
+        parent: journal.parent,
+        wrapper: journal.wrapper,
+        stage: journal.stage,
+        runtime_generation: start.runtime_generation.into(),
+        runtime_manifest: start.runtime_manifest_sha256.into(),
+        child_group: child.id(),
+    })
 }
 
 #[derive(Serialize)]
