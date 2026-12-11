@@ -75,6 +75,11 @@ final class StaticExportModel: ObservableObject {
         guard let result = ordinaryBakeResult, result.run.completedResultIsCurrent else { return nil }
         return result.receipt
     }
+    @Published private var ordinaryBakeViewerOwner: NativeOrdinaryBakeRun?
+    @Published var ordinaryBakeViewerPresentation: NativeOrdinaryBakeViewerPresentation?
+    private var retainedBakeViewerPresentation: NativeOrdinaryBakeViewerPresentation?
+    private var ordinaryBakeViewerCloseBudget: (local: Duration, helper: Duration)?
+    var retainsOrdinaryBakeViewer: Bool { ordinaryBakeViewerOwner != nil }
     @Published private var pendingStart: StartAttempt?
     private var exportBinding: ExportBinding?
     private var nativeStartInFlight = false
@@ -83,7 +88,7 @@ final class StaticExportModel: ObservableObject {
     var exportStatusUnconfirmed: Bool { (pendingStart != nil && !starting) || status?.hasUnconfirmedCommit == true }
     var hasUnsettledExport: Bool {
         starting || running || pendingStart != nil || status?.hasUnconfirmedCommit == true || cancellingExport || draining
-            || retainsOrdinaryBake || cancellingBake
+            || retainsOrdinaryBake || cancellingBake || retainsOrdinaryBakeViewer
     }
     var settledStatus: NativeStaticExportStatus? {
         guard !hasUnsettledExport, let binding = exportBinding, isCurrent(binding) else { return nil }
@@ -388,12 +393,62 @@ final class StaticExportModel: ObservableObject {
         }
     }
 
+    // Dormant until the mounted Host advertises the reviewed Viewer route.
+    // The returned Entry is never projected into the legacy Viewer binding.
+    func showOrdinaryBakeViewer(cutoff: ContinuousClock.Instant,
+                                localRetirementBudget: Duration, helperCloseBudget: Duration) async {
+        guard !hasUnsettledExport, !openingViewer, !closingViewer, viewerReservation == nil,
+              ordinaryBakeViewerOwner == nil, localRetirementBudget > .zero, helperCloseBudget > .zero,
+              let result = ordinaryBakeResult, result.run.completedResultIsCurrent else { return }
+        let run = result.run
+        ordinaryBakeViewerOwner = run
+        ordinaryBakeViewerCloseBudget = (localRetirementBudget, helperCloseBudget)
+        openingViewer = true
+        failure = nil
+        defer {
+            openingViewer = false
+            if !run.holdsOriginalViewer {
+                ordinaryBakeViewerOwner = nil
+                ordinaryBakeViewerCloseBudget = nil
+            }
+        }
+        do {
+            let entry = try await run.openVerifiedViewer(cutoff: cutoff)
+            let presentation = NativeOrdinaryBakeViewerPresentation(entry: entry)
+            retainedBakeViewerPresentation = presentation
+            ordinaryBakeViewerPresentation = presentation
+        } catch { failure = error as? BridgeFailure ?? BridgeFailure("NATIVE_STATIC_VIEWER_UNAVAILABLE") }
+    }
+
+    func closeOrdinaryBakeViewer(id: String) async {
+        guard !openingViewer, !closingViewer, let run = ordinaryBakeViewerOwner, run.originalViewerID == id,
+              let budget = ordinaryBakeViewerCloseBudget else { return }
+        let localDeadline = ContinuousClock.now.advanced(by: budget.local)
+        let presentation = retainedBakeViewerPresentation
+        guard presentation == nil || presentation?.id == id else { return }
+        closingViewer = true
+        defer { closingViewer = false }
+        do {
+            try await run.closeVerifiedViewer(id: id, localRetirement: {
+                if let presentation, !(await presentation.retire(until: localDeadline)) { return false }
+                // A privately held presentation is never discarded for a mere
+                // SwiftUI dismissal. With no presentation this Entry was never mounted.
+                self.ordinaryBakeViewerPresentation = nil
+                return true
+            }, cutoff: { ContinuousClock.now.advanced(by: budget.helper) })
+            ordinaryBakeViewerOwner = nil
+            ordinaryBakeViewerCloseBudget = nil
+            retainedBakeViewerPresentation = nil
+            failure = nil
+        } catch { failure = error as? BridgeFailure ?? BridgeFailure("NATIVE_STATIC_VIEWER_UNAVAILABLE") }
+    }
+
     func invalidateOrdinaryBake() {
         ordinaryBakeOwner?.invalidate()
     }
 
     func cancelAndWait() async -> Bool {
-        guard !draining, !retainsOrdinaryBake else { return false }
+        guard !draining, !retainsOrdinaryBake, !retainsOrdinaryBakeViewer else { return false }
         draining = true
         defer {
             draining = false
@@ -532,6 +587,12 @@ struct NativeStaticExportView: View {
             }
             if model.viewerClosePending { Button("전시 닫기 다시 시도") { Task { await model.closeViewer() } } }
             if !model.notice.isEmpty { Text(model.notice).foregroundStyle(.secondary) }
+        }
+        .sheet(item: $model.ordinaryBakeViewerPresentation) { presentation in
+            NativeStaticViewerSheet(entry: presentation.entry, close: {
+                Task { await model.closeOrdinaryBakeViewer(id: presentation.id) }
+            }, ordinaryBake: presentation)
+                .interactiveDismissDisabled()
         }
         .sheet(item: $model.viewer) { entry in
             NativeStaticViewerSheet(entry: entry) { Task { await model.closeViewer(id: entry.id) } }

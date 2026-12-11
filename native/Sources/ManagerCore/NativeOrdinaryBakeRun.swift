@@ -71,6 +71,13 @@ public final class NativeOrdinaryBakeRun {
         }
     }
 
+    private enum ViewerState {
+        case idle
+        case opening
+        case reserved(NativeStaticViewerEntry)
+        case closing(NativeStaticViewerEntry)
+    }
+
     private let bridge: NativeBridge
     private let context: Context
     private let document: NativeDocumentState
@@ -84,12 +91,15 @@ public final class NativeOrdinaryBakeRun {
     private let generation: UUID
     private let lifetime: NativeOrdinaryBakeLifetime
     private let current: @MainActor () -> Bool
+    private let viewerSessionIsCurrent: @MainActor () -> Bool
 
     private var spent = false
     private var working = false
     private var cancellationSpent = false
     private var returned = false
     private var completed = false
+    private var verifiedViewerReceipt: NativeOrdinaryBakeWire.CompletedReceipt?
+    private var viewerState = ViewerState.idle
     private var jobId: UUID?
     private var originalOffer: NativeOrdinaryBakeWire.ObserverOffer?
     private var observerRetirement: NativeOrdinaryBakeObserverRetirement?
@@ -102,6 +112,7 @@ public final class NativeOrdinaryBakeRun {
 
     public init(bridge: NativeBridge, context: Context, runtime: NativeHostStatus, document: NativeDocumentState,
                 completed: NativePublicationCompleted, output: URL, cutoff: ContinuousClock.Instant,
+                viewerSessionIsCurrent: @escaping @MainActor () -> Bool = { false },
                 current: @escaping @MainActor () -> Bool) throws {
         guard runtime.supportsOrdinaryBake,
               let id = runtime.runtime?.jobId, NativeOrdinaryBakeSelector.isCanonicalID(id),
@@ -134,6 +145,7 @@ public final class NativeOrdinaryBakeRun {
         self.generation = generation
         lifetime = NativeOrdinaryBakeLifetime(writeCutoff: cutoff)
         self.current = current
+        self.viewerSessionIsCurrent = viewerSessionIsCurrent
     }
 
     public var holdsOriginalOwner: Bool { spent && !returned }
@@ -141,6 +153,55 @@ public final class NativeOrdinaryBakeRun {
 
     public func invalidate() {
         lifetime.invalidate()
+    }
+
+    public var holdsOriginalViewer: Bool {
+        if case .idle = viewerState { return false }
+        return true
+    }
+
+    public var originalViewerID: String? {
+        switch viewerState {
+        case .idle, .opening: nil
+        case .reserved(let entry), .closing(let entry): entry.id
+        }
+    }
+
+    /// The caller arms this only for the mounted, physically returning Host
+    /// Viewer route. Until then no ordinary UI action invokes this method.
+    public func openVerifiedViewer(cutoff: ContinuousClock.Instant) async throws -> NativeStaticViewerEntry {
+        guard case .idle = viewerState, completedResultIsCurrent, viewerSessionIsCurrent(),
+              let receipt = verifiedViewerReceipt, jobId != nil, matchesReturnedRoot(receipt),
+              ContinuousClock.now < cutoff else { throw Self.held }
+        try Task.checkCancellation()
+        viewerState = .opening
+        let lifetime = NativeOrdinaryBakeLifetime(writeCutoff: cutoff)
+        guard case .viewerOpened(let entry) = try await bridge.requestOrdinaryBakeViewer(
+            context, selector: selector, lifetime: lifetime, operation: .open
+        ) else { throw Self.held }
+        // An authenticated ID is retained even if this App can no longer
+        // present it. A mute Open leaves .opening and supplies no Close ID.
+        viewerState = .reserved(entry)
+        guard completedResultIsCurrent, viewerSessionIsCurrent(), matchesReturnedRoot(receipt),
+              entry.revisionSha256 == receipt.export.revisionSha256, !Task.isCancelled else { throw Self.held }
+        return entry
+    }
+
+    public func closeVerifiedViewer(id: String, localRetirement: @MainActor () async -> Bool,
+                                    cutoff: @MainActor () -> ContinuousClock.Instant) async throws {
+        guard case .reserved(let entry) = viewerState, entry.id == id else { throw Self.held }
+        // Reserve this operation before the local asynchronous retirement.
+        // Retiring the exact view can proceed even if remote scope is stale.
+        viewerState = .closing(entry)
+        guard await localRetirement(), viewerSessionIsCurrent() else { throw Self.held }
+        try Task.checkCancellation()
+        let deadline = cutoff()
+        guard ContinuousClock.now < deadline else { throw Self.held }
+        let lifetime = NativeOrdinaryBakeLifetime(writeCutoff: deadline)
+        guard case .viewerClosed = try await bridge.requestOrdinaryBakeViewer(
+            context, selector: selector, lifetime: lifetime, operation: .close(viewerId: entry.id)
+        ), viewerSessionIsCurrent() else { throw Self.held }
+        viewerState = .idle
     }
 
     public func perform() async throws -> Disposition {
@@ -450,6 +511,7 @@ public final class NativeOrdinaryBakeRun {
               receipt.baseManifestSHA256 == base, receipt.export.manifestSha256 != base,
               receipt.bodySHA256 == offer.source.bodySHA256, receipt.export.indexSha256 == offer.source.indexSHA256,
               matchesReturnedRoot(receipt) else { throw Self.held }
+        verifiedViewerReceipt = receipt
         return receipt.export
     }
 

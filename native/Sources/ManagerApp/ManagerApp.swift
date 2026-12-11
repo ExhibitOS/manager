@@ -147,7 +147,8 @@ final class ManagerModel: ObservableObject {
     }
 
     private func runConnectedAuthoring(_ request: LocalAuthoringRequest, generation: UUID) async -> LocalAuthoringReply {
-        guard !connectedAuthoringRequestInFlight, !staticExport.retainsOrdinaryBake, !busy, !quitting, !pendingRestoration,
+        guard !connectedAuthoringRequestInFlight, !staticExport.retainsOrdinaryBake, !staticExport.retainsOrdinaryBakeViewer,
+              !busy, !quitting, !pendingRestoration,
               generation == retainedAuthoringGeneration, authoringReady,
               let originalBridge = bridge, let originalContext = context, let binding = retainedAuthoring,
               !binding.selectedOex, let native, binding.matches(context: originalContext, status: native)
@@ -501,7 +502,8 @@ final class ManagerModel: ObservableObject {
         a.userId == b.userId && a.tenantId == b.tenantId && a.role == b.role && a.csrfToken == b.csrfToken && a.expiresAt == b.expiresAt
     }
     private func bindStaticExport() async {
-        guard !staticExport.retainsOrdinaryBake, native?.configuration?.kind == "personal", let bridge, let context else { return }
+        guard !staticExport.retainsOrdinaryBake, !staticExport.retainsOrdinaryBakeViewer,
+              native?.configuration?.kind == "personal", let bridge, let context else { return }
         await staticExport.connect(connectionIsCurrent: { [weak self] in
             guard let self else { return false }
             return self.bridge === bridge && self.context?.selectionToken == context.selectionToken
@@ -552,8 +554,15 @@ final class ManagerModel: ObservableObject {
                                            requireOrdinaryBake: true, current: isCurrent)
             guard isCurrent(), !pollingStatus, !connectedAuthoringRequestInFlight,
                   !presentationPending, model.canChooseExport else { return }
+            let viewerSessionIsCurrent: @MainActor () -> Bool = { [weak self, weak model] in
+                guard let self, let model, let currentNative = self.native else { return false }
+                return self.staticExport === model && self.bridge === bridge
+                    && self.retainedAuthoringGeneration == retainedGeneration
+                    && authoring.matches(context: self.context, status: currentNative)
+            }
             let run = try NativeOrdinaryBakeRun(bridge: bridge, context: context, runtime: native, document: document,
-                                                completed: completed, output: output, cutoff: cutoff, current: isCurrent)
+                                                completed: completed, output: output, cutoff: cutoff,
+                                                viewerSessionIsCurrent: viewerSessionIsCurrent, current: isCurrent)
             await model.performOrdinaryBake(run)
         } catch { failure = error as? BridgeFailure ?? BridgeFailure("NATIVE_STATIC_EXPORT_FAILED") }
     }
@@ -725,7 +734,8 @@ final class ManagerModel: ObservableObject {
     }
 
     private func pollRuntime() async {
-        guard let bridge, let context, !busy, !quitting, !pollingStatus, !staticExport.retainsOrdinaryBake else { return }
+        guard let bridge, let context, !busy, !quitting, !pollingStatus,
+              !staticExport.retainsOrdinaryBake, !staticExport.retainsOrdinaryBakeViewer else { return }
         // Passive observations must not move content or toggle action controls.
         // NativeBridge serializes the pipe; the ticket rejects observations
         // superseded by a foreground operation while the actor was awaiting I/O.
