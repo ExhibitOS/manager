@@ -4,6 +4,8 @@
 use super::*;
 #[path = "native_static_export_diagnostics.rs"]
 mod diagnostics;
+#[path = "native_static_export_ordinary_wire.rs"]
+pub mod ordinary_wire;
 #[path = "native_static_export_room_indirect.rs"]
 mod room_indirect;
 pub use room_indirect::{IndirectBake, RoomIndirect};
@@ -119,6 +121,8 @@ pub struct Input {
     pub room_indirect: Option<RoomIndirect>,
     #[serde(default, deserialize_with = "read_detail_mode")]
     pub detail_mode: Option<DetailMode>,
+    #[serde(default, deserialize_with = "ordinary_wire::present")]
+    pub(crate) ordinary_bake: Option<ordinary_wire::Start>,
     output_parent_identity: Option<DirectoryIdentity>,
     saved_head: Option<SavedHead>,
     #[serde(skip)]
@@ -148,7 +152,17 @@ impl ProtectedDocument {
     }
 }
 impl Input {
+    pub(crate) fn checked_ordinary_start(&self) -> bool {
+        self.ordinary_bake.as_ref().is_some_and(ordinary_wire::Start::valid)
+            && !self.private_editor && self.room_indirect.is_none() && self.detail_mode.is_none()
+            && self.output_parent_identity.is_some()
+            && self.saved_head.as_ref().is_some_and(|head| !head.isolated())
+    }
+
     fn check_saved_head_mode(&self) -> Result<()> {
+        if self.ordinary_bake.is_some() {
+            return Err(err("NATIVE_ORDINARY_BAKE_UNAVAILABLE"));
+        }
         let Some(head) = &self.saved_head else {
             return if self.room_indirect.is_some() {
                 Err(err("NATIVE_SAVED_HEAD_EXPORT_UNAVAILABLE"))

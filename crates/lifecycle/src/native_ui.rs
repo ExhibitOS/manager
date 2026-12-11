@@ -2,6 +2,8 @@
 //! Presentation preferences only. Credentials, lifecycle jobs, and publication
 //! acceptance stay in their existing stores; visiting a step never completes it.
 use super::*;
+#[cfg(target_os = "macos")]
+use super::native_static_export::ordinary_wire;
 
 const FILE: &str = "native-ui.json";
 
@@ -114,6 +116,20 @@ pub struct Request {
     pub command: Command,
 }
 
+impl Request {
+    pub fn from_json_line(line: &[u8]) -> std::result::Result<Self, serde_json::Error> {
+        let value: Self = serde_json::from_slice(line)?;
+        #[cfg(target_os = "macos")]
+        match &value.command {
+            Command::OrdinaryBakeFollowup { .. } => ordinary_wire::check_followup_fields(line)?,
+            Command::StaticExport { export, .. } if export.ordinary_bake.is_some() =>
+                ordinary_wire::check_start_fields(line)?,
+            _ => {}
+        }
+        Ok(value)
+    }
+}
+
 pub enum Command {
     #[cfg(target_os = "macos")]
     NativeModelAdoption {
@@ -150,6 +166,11 @@ pub enum Command {
     #[cfg(target_os = "macos")]
     StaticExportCancel {
         selection_token: String,
+    },
+    #[cfg(target_os = "macos")]
+    OrdinaryBakeFollowup {
+        selection_token: String,
+        followup: ordinary_wire::Followup,
     },
     #[cfg(target_os = "macos")]
     StaticViewerOpen { selection_token: String, job_id: String },
@@ -294,6 +315,12 @@ struct WireRequest {
     #[cfg(target_os = "macos")]
     export: Option<super::native_static_export::Input>,
     #[cfg(target_os = "macos")]
+    #[serde(rename = "ordinaryBake", default, deserialize_with = "ordinary_wire::present")]
+    ordinary_bake: Option<ordinary_wire::Selector>,
+    #[cfg(target_os = "macos")]
+    #[serde(default, deserialize_with = "ordinary_wire::present")]
+    capture: Option<Box<serde_json::value::RawValue>>,
+    #[cfg(target_os = "macos")]
     static_viewer_id: Option<String>,
     #[cfg(target_os = "macos")]
     backup: Option<super::native_backup::Input>,
@@ -319,6 +346,36 @@ struct WireRequest {
 impl TryFrom<WireRequest> for Request {
     type Error = &'static str;
     fn try_from(wire: WireRequest) -> std::result::Result<Self, Self::Error> {
+        #[cfg(target_os = "macos")]
+        if wire.ordinary_bake.is_some() || wire.capture.is_some() || wire.command == "static_export_bake_capture" {
+            if wire.adoption.is_some() || wire.hosting.is_some() || wire.maintenance.is_some()
+                || wire.state.is_some() || wire.account.is_some() || wire.transfer.is_some()
+                || wire.thumbnail.is_some() || wire.oex_import.is_some() || wire.document.is_some()
+                || wire.publication.is_some() || wire.export.is_some() || wire.static_viewer_id.is_some()
+                || wire.backup.is_some() || wire.oex_save.is_some()
+            {
+                return Err("NATIVE_PROTOCOL_INVALID");
+            }
+            #[cfg(all(feature = "workspace-v5-owner-validation", debug_assertions))]
+            if wire.hayes_execute.is_some() || wire.hayes_job_id.is_some()
+                || wire.hayes_current_artwork_revision.is_some() || wire.hayes_finished_artwork_id.is_some()
+                || wire.hayes_finished_display_sha256.is_some() || wire.hayes_preopen_claim.is_some()
+                || wire.hayes_preopen_terminal.is_some() || wire.thumbnail_preview_trace_id.is_some()
+            {
+                return Err("NATIVE_PROTOCOL_INVALID");
+            }
+            let selection_token = wire.selection_token.ok_or("NATIVE_PROTOCOL_INVALID")?;
+            let selector = wire.ordinary_bake.ok_or("NATIVE_PROTOCOL_INVALID")?;
+            let followup = match (wire.command.as_str(), wire.capture) {
+                ("static_export_status", None) if selector.valid(false) => ordinary_wire::Followup::Status(selector),
+                ("static_export_cancel", None) if selector.valid(true) => ordinary_wire::Followup::Cancel(selector),
+                ("static_export_bake_capture", Some(capture)) if selector.valid(true) =>
+                    ordinary_wire::Followup::Capture(selector, ordinary_wire::Capture::parse(&capture)?),
+                _ => return Err("NATIVE_PROTOCOL_INVALID"),
+            };
+            return Ok(Self { version: wire.version, id: wire.id,
+                command: Command::OrdinaryBakeFollowup { selection_token, followup } });
+        }
         #[cfg(all(feature = "workspace-v5-owner-validation", debug_assertions, target_os = "macos"))]
         if wire.thumbnail_preview_trace_id.is_some() && wire.command != "native_start" {
             return Err("NATIVE_PROTOCOL_INVALID");
@@ -533,7 +590,7 @@ impl TryFrom<WireRequest> for Request {
             }
             let selection_token = wire.selection_token.ok_or("NATIVE_PROTOCOL_INVALID")?;
             let command = match (wire.command.as_str(), wire.export) {
-                ("static_export", Some(export)) => Command::StaticExport {
+                ("static_export", Some(export)) if export.ordinary_bake.is_none() || export.checked_ordinary_start() => Command::StaticExport {
                     selection_token,
                     export,
                 },
@@ -856,6 +913,7 @@ impl Request {
             | Command::StaticExport { .. }
             | Command::StaticExportStatus { .. }
             | Command::StaticExportCancel { .. }
+            | Command::OrdinaryBakeFollowup { .. }
             | Command::StaticViewerOpen { .. }
             | Command::StaticViewerClose { .. }
             | Command::NativePrepare { .. }

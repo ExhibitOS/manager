@@ -1123,6 +1123,13 @@ impl Host {
         if request.version != 1 || request.id > 9_007_199_254_740_991 {
             return Err(err("NATIVE_PROTOCOL_INVALID"));
         }
+        // Parsing is independent of producer and Runtime admission. This
+        // staged protocol must not reach legacy work or allocate a job.
+        if matches!(&request.command, UiCommand::OrdinaryBakeFollowup { .. })
+            || matches!(&request.command, UiCommand::StaticExport { export, .. } if export.ordinary_bake.is_some())
+        {
+            return Err(err("NATIVE_ORDINARY_BAKE_UNAVAILABLE"));
+        }
         if self.private_exb_maintenance {
             use super::installations::native_maintenance::Input;
             let recovery = self.fresh_ordinary_root.is_some();

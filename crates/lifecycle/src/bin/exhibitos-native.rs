@@ -379,7 +379,7 @@ fn run_host(mut host: impl StdioHost) -> i32 {
             if *byte != b'\n' {
                 continue;
             }
-            let request = serde_json::from_slice::<Request>(&frame);
+            let request = Request::from_json_line(&frame);
             frame.fill(0);
             frame.clear();
             let response = match request {
