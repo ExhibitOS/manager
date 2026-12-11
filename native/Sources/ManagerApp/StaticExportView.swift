@@ -92,11 +92,13 @@ final class StaticExportModel: ObservableObject {
         guard poll == nil else { return }
         poll = Task { [weak self] in
             defer { self?.poll = nil }
-            while let self, !Task.isCancelled, self.running, !self.draining {
+            while let self, !Task.isCancelled, let active = self.status, active.running, !self.draining {
                 do {
                     try await Task.sleep(for: .milliseconds(250))
                     guard !Task.isCancelled, !self.draining, !self.cancellingExport, let read = self.read else { return }
-                    let observed = try await read()
+                    guard let observed = try await read(), self.matchesOriginalExport(observed, active) else {
+                        throw BridgeFailure("NATIVE_STATIC_STOP_PENDING")
+                    }
                     guard !Task.isCancelled, !self.draining, !self.cancellingExport else { return }
                     self.status = observed
                 } catch is CancellationError { return }
@@ -177,7 +179,7 @@ final class StaticExportModel: ObservableObject {
         cancellingExport = true
         defer { cancellingExport = false }
         do {
-            guard let observed = try await cancel(), observed.jobId == active.jobId else {
+            guard let observed = try await cancel(), matchesOriginalExport(observed, active) else {
                 throw BridgeFailure("NATIVE_STATIC_STOP_PENDING")
             }
             status = observed
@@ -208,7 +210,7 @@ final class StaticExportModel: ObservableObject {
             await requestCancelExport()
             while running, ContinuousClock.now < end {
                 try await Task.sleep(for: .milliseconds(100))
-                guard let read, let observed = try await read(), observed.jobId == active.jobId else { return false }
+                guard let read, let observed = try await read(), matchesOriginalExport(observed, active) else { return false }
                 status = observed
             }
             return !running
@@ -216,6 +218,13 @@ final class StaticExportModel: ObservableObject {
             failure = error as? BridgeFailure ?? BridgeFailure("NATIVE_STATIC_EXPORT_FAILED")
             return false
         }
+    }
+
+    private func matchesOriginalExport(_ observed: NativeStaticExportStatus, _ active: NativeStaticExportStatus) -> Bool {
+        observed.jobId == active.jobId && observed.workspaceId == active.workspaceId
+            && observed.tenantId == active.tenantId && observed.principalId == active.principalId
+            && observed.publicationId == active.publicationId && observed.revisionSha256 == active.revisionSha256
+            && observed.output == active.output && (observed.running || ["completed", "failed", "cancelled"].contains(observed.state))
     }
 }
 
