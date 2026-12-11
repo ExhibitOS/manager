@@ -76,7 +76,8 @@ final class StaticExportModel: ObservableObject {
         return result.receipt
     }
     @Published private var ordinaryBakeViewerOwner: NativeOrdinaryBakeRun?
-    @Published var ordinaryBakeViewerPresentation: NativeOrdinaryBakeViewerPresentation?
+    @Published private(set) var ordinaryBakeViewerPresentation: NativeOrdinaryBakeViewerPresentation?
+    @Published private var ordinaryBakePresenterID: UUID?
     private var retainedBakeViewerPresentation: NativeOrdinaryBakeViewerPresentation?
     private var ordinaryBakeViewerCloseBudget: (local: Duration, helper: Duration)?
     var retainsOrdinaryBakeViewer: Bool { ordinaryBakeViewerOwner != nil }
@@ -393,15 +394,28 @@ final class StaticExportModel: ObservableObject {
         }
     }
 
+    func attachOrdinaryBakePresenter(_ id: UUID) {
+        guard ordinaryBakePresenterID == nil else { return }
+        ordinaryBakePresenterID = id
+    }
+
+    func detachOrdinaryBakePresenter(_ id: UUID) {
+        guard ordinaryBakePresenterID == id else { return }
+        ordinaryBakePresenterID = nil
+        if let presentation = ordinaryBakeViewerPresentation, presentation.withdrawBeforeMount() {
+            ordinaryBakeViewerPresentation = nil
+        }
+    }
+
     var canOpenOrdinaryBakeViewer: Bool {
-        !choosing && !hasUnsettledExport && !readingExportStatus && !openingViewer && !closingViewer
+        ordinaryBakePresenterID != nil && !choosing && !hasUnsettledExport && !readingExportStatus && !openingViewer && !closingViewer
             && viewerReservation == nil && ordinaryBakeResult?.run.canOpenVerifiedViewer == true
     }
 
     func showOrdinaryBakeViewer(cutoff: ContinuousClock.Instant,
                                 localRetirementBudget: Duration, helperCloseBudget: Duration) async {
         guard canOpenOrdinaryBakeViewer, localRetirementBudget > .zero, helperCloseBudget > .zero,
-              let result = ordinaryBakeResult else { return }
+              let presenter = ordinaryBakePresenterID, let result = ordinaryBakeResult else { return }
         let run = result.run
         ordinaryBakeViewerOwner = run
         ordinaryBakeViewerCloseBudget = (localRetirementBudget, helperCloseBudget)
@@ -416,7 +430,9 @@ final class StaticExportModel: ObservableObject {
         }
         do {
             let entry = try await run.openVerifiedViewer(cutoff: cutoff)
-            guard run.verifiedViewerIsPresentable else { throw BridgeFailure("NATIVE_STATIC_VIEWER_UNAVAILABLE") }
+            guard ordinaryBakePresenterID == presenter, run.verifiedViewerIsPresentable else {
+                throw BridgeFailure("NATIVE_STATIC_VIEWER_UNAVAILABLE")
+            }
             let presentation = NativeOrdinaryBakeViewerPresentation(entry: entry)
             retainedBakeViewerPresentation = presentation
             ordinaryBakeViewerPresentation = presentation
@@ -447,7 +463,8 @@ final class StaticExportModel: ObservableObject {
     }
 
     var canCloseUnpresentedOrdinaryBakeViewer: Bool {
-        !openingViewer && !closingViewer && retainedBakeViewerPresentation == nil
+        !openingViewer && !closingViewer && ordinaryBakeViewerPresentation == nil
+            && (retainedBakeViewerPresentation == nil || retainedBakeViewerPresentation?.hasReturned == true)
             && ordinaryBakeViewerOwner?.closableViewerID != nil
     }
 
@@ -520,6 +537,54 @@ final class StaticExportModel: ObservableObject {
     }
 }
 
+// The Manager window owns this presenter across all workspace steps.
+@MainActor
+struct NativeOrdinaryBakeViewerHost: ViewModifier {
+    @ObservedObject var model: StaticExportModel
+    @State private var attachment: (model: StaticExportModel, id: UUID)?
+
+    private func attach() {
+        guard attachment?.model !== model else { return }
+        detach()
+        let id = UUID()
+        attachment = (model, id)
+        model.attachOrdinaryBakePresenter(id)
+    }
+
+    private func detach() {
+        guard let attachment else { return }
+        attachment.model.detachOrdinaryBakePresenter(attachment.id)
+        self.attachment = nil
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear { attach() }
+            .onDisappear { detach() }
+            .onChange(of: ObjectIdentifier(model)) {
+                if attachment != nil { attach() }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if model.retainsOrdinaryBakeViewer && model.openingViewer {
+                    ProgressView("그림자를 베이크한 전시를 확인하고 있습니다…")
+                        .padding()
+                }
+                if model.canCloseUnpresentedOrdinaryBakeViewer {
+                    Button("그림자를 베이크한 전시 닫기") {
+                        Task { await model.closeUnpresentedOrdinaryBakeViewer() }
+                    }
+                    .padding()
+                }
+            }
+            .sheet(item: Binding(get: { model.ordinaryBakeViewerPresentation }, set: { _ in })) { presentation in
+                NativeStaticViewerSheet(entry: presentation.entry, close: {
+                    Task { await model.closeOrdinaryBakeViewer(id: presentation.id) }
+                }, ordinaryBake: presentation)
+                    .interactiveDismissDisabled()
+            }
+    }
+}
+
 struct NativeStaticExportView: View {
     @ObservedObject var model: StaticExportModel
     let completed: NativePublicationCompleted?
@@ -580,12 +645,6 @@ struct NativeStaticExportView: View {
                     Button("그림자를 베이크한 전시 열기") { Task { await openBakeViewer() } }
                 }
             }
-            if model.retainsOrdinaryBakeViewer && model.openingViewer {
-                ProgressView("그림자를 베이크한 전시를 확인하고 있습니다…")
-            }
-            if model.canCloseUnpresentedOrdinaryBakeViewer {
-                Button("그림자를 베이크한 전시 닫기") { Task { await model.closeUnpresentedOrdinaryBakeViewer() } }
-            }
             if let value = model.settledStatus {
                 if value.state == "completed", let receipt = value.receipt, value.hasMatchingReceipt(receipt) {
                     if completed?.publication.publicationId != receipt.publicationId { Text("이전에 준비한 전시의 저장 결과입니다.").foregroundStyle(.secondary) }
@@ -617,12 +676,6 @@ struct NativeStaticExportView: View {
             }
             if model.viewerClosePending { Button("전시 닫기 다시 시도") { Task { await model.closeViewer() } } }
             if !model.notice.isEmpty { Text(model.notice).foregroundStyle(.secondary) }
-        }
-        .sheet(item: $model.ordinaryBakeViewerPresentation) { presentation in
-            NativeStaticViewerSheet(entry: presentation.entry, close: {
-                Task { await model.closeOrdinaryBakeViewer(id: presentation.id) }
-            }, ordinaryBake: presentation)
-                .interactiveDismissDisabled()
         }
         .sheet(item: $model.viewer) { entry in
             NativeStaticViewerSheet(entry: entry) { Task { await model.closeViewer(id: entry.id) } }

@@ -22,6 +22,15 @@ final class NativeOrdinaryBakeViewerPresentation: Identifiable {
     }
 
     var isRetiring: Bool { phase == .retiring }
+    var hasReturned: Bool { phase == .returned }
+
+    // Only the never-mounted case is eligible for withdrawal when the
+    // presenting window disappears. A late view factory cannot mount it.
+    func withdrawBeforeMount() -> Bool {
+        guard phase == .unmounted else { return false }
+        phase = .returned
+        return true
+    }
 
     func mount(_ web: WKWebView, delegate: any WKNavigationDelegate) -> Bool {
         guard phase == .unmounted, view == nil, web.navigationDelegate === delegate else { return false }
@@ -36,8 +45,7 @@ final class NativeOrdinaryBakeViewerPresentation: Identifiable {
     func retire(until deadline: ContinuousClock.Instant) async -> Bool {
         switch phase {
         case .unmounted:
-            phase = .returned
-            return true
+            return withdrawBeforeMount()
         case .mounted:
             guard let view, let delegate, view.navigationDelegate === delegate else {
                 phase = .held

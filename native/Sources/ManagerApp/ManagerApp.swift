@@ -1058,6 +1058,7 @@ struct ManagerView: View {
             }
             ToolbarItem { Button("다시 확인", systemImage: "arrow.clockwise") { Task { await model.refresh() } }.disabled(model.busy) }
         }
+        .modifier(NativeOrdinaryBakeViewerHost(model: model.staticExport))
     }
     @ViewBuilder private var workbenchStatus: some View {
         if workbenchActive && (model.quitting || model.runtimeBusy || model.busy || model.failure != nil) {
