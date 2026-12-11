@@ -61,7 +61,7 @@ final class ManagerModel: ObservableObject {
     @Published private(set) var maintenanceProgress: String?
     @Published private(set) var backupLocation: URL?
     var pendingRestoration: Bool { native?.restoration.map { $0.state != "activated" } == true }
-    var canMaintain: Bool { !connectedAuthoringRequestInFlight && !busy && !runtimeBusy && !quitting && !hasUnsavedAuthoring && !authoring.busy && !authoring.modelWorkerPending && !authoring.gpuPreviewPending && !exhibitions.busy && !exhibitions.oexImport.busy && !exhibitions.oexImport.hasPendingWork && !publication.busy && !staticExport.running && !hosting.running && !hosting.busy && context != nil }
+    var canMaintain: Bool { !connectedAuthoringRequestInFlight && !busy && !runtimeBusy && !quitting && !hasUnsavedAuthoring && !authoring.busy && !authoring.modelWorkerPending && !authoring.gpuPreviewPending && !exhibitions.busy && !exhibitions.oexImport.busy && !exhibitions.oexImport.hasPendingWork && !publication.busy && !staticExport.hasUnsettledExport && !hosting.running && !hosting.busy && context != nil }
     var hasUnsavedAuthoring: Bool { authoring.dirty || authoring.hasWaitingIntake || exhibitions.dirty || exhibitions.oexImport.hasFile }
     private var bridge: NativeBridge?
     private var pollTask: Task<Void, Never>?
@@ -198,7 +198,7 @@ final class ManagerModel: ObservableObject {
     }
     private var startAfterPrepare = false
     private var serviceRequested = false
-    var mayHaveServices: Bool { serviceRequested || native?.needsShutdown == true || staticExport.running || hosting.running || hosting.busy }
+    var mayHaveServices: Bool { serviceRequested || native?.needsShutdown == true || staticExport.hasUnsettledExport || hosting.running || hosting.busy }
     var runtimeBusy: Bool { native?.busy == true }
     var finalizingRestoration: Bool { runtimeBusy && native?.operation == "activating_restore" }
     var ready: Bool { native?.runtime?.readiness.ready == true }
@@ -531,7 +531,7 @@ final class ManagerModel: ObservableObject {
         defer { busy = false }
         guard await authoring.closeGPUPreviewAndWait() else { failure = BridgeFailure("GPU_PREVIEW_DRAIN_PENDING"); return }
         await authoring.cancelImportAndWait()
-        await staticExport.closeViewer()
+        guard await staticExport.cancelAndWait() else { failure = BridgeFailure("NATIVE_STATIC_STOP_PENDING"); return }
         do { native = try await bridge.stop(context); schedulePoll() }
         catch { failure = error as? BridgeFailure ?? BridgeFailure("NATIVE_CONNECTION_FAILED") }
     }
@@ -552,7 +552,7 @@ final class ManagerModel: ObservableObject {
         invalidateRetainedAuthoring()
         startAfterPrepare = false
         guard await authoring.closeGPUPreviewAndWait() else { throw BridgeFailure("GPU_PREVIEW_DRAIN_PENDING") }
-        await staticExport.closeViewer()
+        guard await staticExport.cancelAndWait() else { throw BridgeFailure("NATIVE_STATIC_STOP_PENDING") }
         native = try await bridge.stop(context)
         try await waitForMaintenanceIdle(bridge, context)
         guard native?.runtime?.hasOwnedProcesses != true else { throw BridgeFailure("NATIVE_STOP_PENDING") }
