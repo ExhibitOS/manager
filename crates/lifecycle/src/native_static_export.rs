@@ -12,6 +12,10 @@ mod ordinary_capture;
 mod ordinary_stage;
 #[path = "native_static_export_ordinary_worker.rs"]
 mod ordinary_worker;
+#[path = "native_static_export_ordinary_job.rs"]
+mod ordinary_job;
+#[path = "native_static_export_ordinary_descriptor.rs"]
+mod ordinary_descriptor;
 #[path = "native_static_export_room_indirect.rs"]
 mod room_indirect;
 pub use room_indirect::{IndirectBake, RoomIndirect};

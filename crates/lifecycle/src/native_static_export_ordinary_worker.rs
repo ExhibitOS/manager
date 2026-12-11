@@ -9,8 +9,8 @@ use super::{
 };
 
 use super::{
-    DetailTree, Instant, Receipt, detail_nonblocking, ordinary_stage::verify_final,
-    owned_child_group_absent, wait_detail_child,
+    DetailTree, Instant, Receipt, detail_nonblocking, ordinary_descriptor::Binding,
+    ordinary_stage::verify_final, owned_child_group_absent, wait_detail_child,
 };
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
@@ -161,15 +161,10 @@ pub(super) fn exchange(
     }
     base.recheck(stage, journal, check)?;
     let settled = owner.observer_returned(&base_manifest_sha256)?;
-    let settled_pins: PlanPins = serde_json::from_str(settled.plan.get()).map_err(|_| bad())?;
-    if &settled.source != &base.source
-        || settled.base_manifest_sha256 != base_manifest_sha256
-        || settled_pins.base_manifest_sha256 != base_manifest_sha256
-        || pins.inventory_sha256 != settled_pins.inventory_sha256
-        || pins.projection_policy_sha256 != settled_pins.projection_policy_sha256
-    {
+    if &settled.source != &base.source || settled.base_manifest_sha256 != base_manifest_sha256 {
         return Err(bad());
     }
+    let binding = Binding::from_plan(&plan, &settled, &base.source)?;
     write_settled(
         writer,
         start.job_id,
@@ -220,15 +215,7 @@ pub(super) fn exchange(
     else {
         return Err(bad());
     };
-    let (receipt, tree) = verify_final(
-        stage,
-        journal,
-        &base,
-        &manifest_sha256,
-        &pins.inventory_sha256,
-        &pins.projection_policy_sha256,
-        check,
-    )?;
+    let (receipt, tree) = verify_final(stage, journal, &base, &manifest_sha256, &binding, check)?;
     owner.persist_verified_staging(&receipt)?;
     tree.recheck(&stage.directory, check)?;
     stage.check(journal)?;

@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Rejoin the same held ordinary source before the observer and final ACK.
 use super::{
-    BTreeMap, BTreeSet, DetailJournal, DetailNode, DetailStage, DetailTree, DirectoryIdentity,
-    File, Manifest, OsStr, Receipt, Result, bad, digest, export_manifest, hash_valid,
-    open_stage_entry,
-    ordinary_wire::{Quality, Source},
-    verify_and_sync_detail_file, verify_detail_stage, verify_detail_stage_with,
+    DetailJournal, DetailNode, DetailStage, DetailTree, DirectoryIdentity, File, Manifest, OsStr,
+    Receipt, Result, bad, digest, export_manifest, hash_valid, open_stage_entry,
+    ordinary_descriptor::Binding, ordinary_wire::Source, verify_and_sync_detail_file,
+    verify_detail_stage, verify_detail_stage_with,
 };
 use serde::Deserialize;
 
@@ -193,53 +192,16 @@ pub(super) fn verify_base(
     Ok(base)
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Descriptor {
-    version: u32,
-    source: Source,
-    inventory_sha256: String,
-    projection_policy_sha256: String,
-    #[serde(default, deserialize_with = "super::ordinary_wire::present")]
-    projection_math: Option<String>,
-    variants: [Variant; 2],
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Variant {
-    quality: Quality,
-    projections: Vec<Projection>,
-    #[serde(rename = "coverage")]
-    _coverage: Vec<serde::de::IgnoredAny>,
-}
-
-#[derive(Deserialize)]
-struct Projection {
-    resource: Resource,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Resource {
-    sha256: String,
-    bytes: u64,
-}
-
 pub(super) fn verify_final(
     stage: &DetailStage,
     journal: &DetailJournal,
     base: &VerifiedBase,
     final_sha256: &str,
-    inventory_sha256: &str,
-    projection_policy_sha256: &str,
+    binding: &Binding,
     check: &impl Fn() -> Result<()>,
 ) -> Result<(Receipt, DetailTree)> {
     base.check_stage(stage, journal)?;
-    if final_sha256 == base.receipt.manifest_sha256
-        || !hash_valid(inventory_sha256)
-        || !hash_valid(projection_policy_sha256)
-    {
+    if final_sha256 == base.receipt.manifest_sha256 {
         return Err(bad());
     }
     let mut companions = Vec::new();
@@ -289,46 +251,17 @@ pub(super) fn verify_final(
         MANIFEST_LIMIT,
         check,
     )?;
-    let descriptor_value: Descriptor =
-        serde_json::from_slice(&descriptor_bytes).map_err(|_| bad())?;
     if descriptor_hash != descriptor.0
         || descriptor_bytes.len() as u64 != descriptor.1
         || receipt.bytes > OUTPUT_LIMIT
-        || descriptor_value.version != 1
-        || descriptor_value.source != base.source
-        || descriptor_value.inventory_sha256 != inventory_sha256
-        || descriptor_value.projection_policy_sha256 != projection_policy_sha256
-        || descriptor_value
-            .projection_math
-            .as_deref()
-            .is_some_and(|math| math != "binary64-v1")
+        || !binding
+            .resources
+            .iter()
+            .eq(resources.iter().map(|(sha, size)| (sha, size)))
     {
         return Err(bad());
     }
-    let allowed: BTreeMap<_, _> = resources
-        .iter()
-        .map(|(sha, size)| (sha.as_str(), *size))
-        .collect();
-    let mut used = BTreeSet::new();
-    for (variant, expected) in descriptor_value
-        .variants
-        .iter()
-        .zip([Quality::Compact, Quality::Detailed])
-    {
-        if variant.quality != expected || variant.projections.is_empty() {
-            return Err(bad());
-        }
-        for projection in &variant.projections {
-            let Resource { sha256, bytes } = &projection.resource;
-            if allowed.get(sha256.as_str()) != Some(bytes) {
-                return Err(bad());
-            }
-            used.insert(sha256.as_str());
-        }
-    }
-    if used.len() != allowed.len() {
-        return Err(bad());
-    }
+    binding.verify_descriptor(&descriptor_bytes)?;
     tree.recheck(&stage.directory, check)?;
     base.check_stage(stage, journal)?;
     Ok((receipt, tree))

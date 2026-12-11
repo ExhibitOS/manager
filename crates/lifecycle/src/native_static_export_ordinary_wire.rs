@@ -181,7 +181,7 @@ pub enum Quality {
     Detailed,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Raster {
     pub quality: Quality,
