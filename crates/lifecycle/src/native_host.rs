@@ -1618,9 +1618,7 @@ impl Host {
                 return serde_json::to_value(entry).map_err(|_| err("STATE_INVALID"));
             }
             UiCommand::StaticViewerClose { selection_token, viewer_id } => {
-                if self.ordinary_bake.as_ref().is_some_and(|job| {
-                    job.holds_viewer() || !self.static_viewer.as_ref().is_some_and(|viewer| viewer.matches(viewer_id))
-                }) {
+                if self.ordinary_bake.as_ref().is_some_and(|job| job.routes_viewer_close(viewer_id)) {
                     return self.close_ordinary_bake_viewer(selection_token, viewer_id);
                 }
                 self.selected(selection_token)?;

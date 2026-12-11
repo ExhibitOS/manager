@@ -10,7 +10,7 @@ use crate::installations::native_static_export::{
     ordinary_run::{Outcome, Owner, Work},
     ordinary_wire::{Capture, Followup, Selector},
 };
-use std::path::Path;
+use std::{collections::BTreeSet, path::Path};
 
 fn unavailable() -> crate::LifecycleError {
     err("NATIVE_ORDINARY_BAKE_UNAVAILABLE")
@@ -35,6 +35,7 @@ pub(super) struct Job {
     phase: Arc<Mutex<Phase>>,
     worker: Option<thread::JoinHandle<()>>,
     viewer: Option<OrdinaryViewer>,
+    returned_viewers: BTreeSet<String>,
 }
 
 fn check_owner(
@@ -109,8 +110,8 @@ impl Job {
         self.owner.matches_job(id)
     }
 
-    pub(super) fn holds_viewer(&self) -> bool {
-        self.viewer.is_some()
+    pub(super) fn routes_viewer_close(&self, id: &str) -> bool {
+        self.viewer.is_some() || self.returned_viewers.contains(id)
     }
 
     fn status(
@@ -271,6 +272,7 @@ impl Host {
             phase,
             worker: Some(worker),
             viewer: None,
+            returned_viewers: BTreeSet::new(),
         });
         Ok(admitted)
     }
@@ -360,6 +362,7 @@ impl Host {
         viewer.close()?;
         check_owner(&self.controller, &self.state, token, &root, generation)?;
         lease.return_bake_session(&root, generation)?;
+        job.returned_viewers.insert(viewer_id.into());
         job.viewer = None;
         Ok(serde_json::json!({"closed": true}))
     }
