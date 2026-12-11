@@ -10,7 +10,7 @@ use crate::{
     },
     native_installation::{Ports, Prepared},
     native_payload::Payload,
-    native_runtime::{Context, Session},
+    native_runtime::{Context, OrdinaryBakeCapability, Session},
 };
 #[cfg(all(feature = "workspace-v5-owner-validation", debug_assertions, target_os = "macos"))]
 #[path = "native_host_adoption_pair.rs"]
@@ -46,6 +46,8 @@ pub struct Status {
     pub backup: Option<super::installations::native_backup::Receipt>,
     pub restoration: Option<super::installations::native_maintenance::Restoration>,
     pub selected_oex: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) ordinary_bake: Option<OrdinaryBakeCapability>,
     pub oex_027_qualified: bool,
     pub oex_028_qualified: bool,
     pub oex_workspace_v6_qualified: bool,
@@ -449,6 +451,10 @@ impl Host {
         Ok(())
     }
     fn snapshot(&self) -> Result<Status> {
+        self.snapshot_with_selection(None)
+    }
+
+    fn snapshot_with_selection(&self, selected: Option<(&str, &Path)>) -> Result<Status> {
         let state = self
             .state
             .lock()
@@ -474,6 +480,20 @@ impl Host {
             backup: state.backup.clone(),
             restoration: state.restoration.clone(),
             selected_oex: state.selected_oex,
+            ordinary_bake: selected.and_then(|(token, root)| {
+                if state.busy
+                    || state.stop_requested
+                    || state.detail_closing
+                    || state.selected_oex
+                    || state.error.is_some()
+                    || state.root.as_deref() != Some(root)
+                {
+                    return None;
+                }
+                state.session.as_ref()?.ordinary_bake_capability(
+                    token, root, state.configuration.as_ref()?, state.runtime.as_ref()?,
+                )
+            }),
             oex_027_qualified: state.oex_027_qualified,
             oex_028_qualified: state.oex_028_qualified,
             oex_workspace_v6_qualified: selected_workspace_import == Some(crate::native_payload::WorkspaceImport::V6),
@@ -903,6 +923,7 @@ impl Host {
                                     session.start_cancellable_observing(&mut observe_phase)
                                 })
                             };
+                            session.qualify_ordinary_bake_ready(&token, started.as_ref().ok());
                             let requested = shared
                                 .lock()
                                 .map_err(|_| err("NATIVE_HOST_UNAVAILABLE"))?
@@ -1094,6 +1115,9 @@ impl Host {
         if !state.busy {
             let pending = self.controller.native_pending_restoration(token)?;
             let prepared = self.controller.with_current(token, |s| {
+                if s.root != root {
+                    return Err(err("INSTALLATION_SELECTION_CHANGED"));
+                }
                 match (s.native_prepared(), s.native_account_required()) {
                     (Ok(prepared), Ok(required)) => Ok((prepared, required)),
                     _ if pending.is_some() => Ok((None, false)),
@@ -1121,7 +1145,7 @@ impl Host {
         } else {
             drop(state);
         }
-        self.snapshot()
+        self.snapshot_with_selection(Some((token, &root)))
     }
     pub fn handle(&mut self, request: Request) -> Result<Value> {
         if request.version != 1 || request.id > 9_007_199_254_740_991 {

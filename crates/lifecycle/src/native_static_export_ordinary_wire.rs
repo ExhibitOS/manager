@@ -90,7 +90,7 @@ where
     T::deserialize(deserializer).map(Some)
 }
 
-fn canonical_id(id: &str) -> bool {
+pub(crate) fn canonical_id(id: &str) -> bool {
     Uuid::parse_str(id).is_ok_and(|value| !value.is_nil() && value.to_string() == id)
 }
 

@@ -104,6 +104,15 @@ const ORDINARY_BAKE_MARKER_SHA256: &str = "d13876d223bec75aa7a95326aa6683178c2ce
 const ORDINARY_BAKE_PLANNER: &str = "platform/scripts/native-stock-primary-shadow-plan.mjs";
 const ORDINARY_BAKE_STAGE_READER: &str = "platform/scripts/local-static-publication-source.mjs";
 const ORDINARY_BAKE_RENDERER: &str = "platform/apps/web/dist-private-static-shadow/renderer.js";
+struct OrdinaryBakeRelease {
+    source_commit: &'static str,
+    producer_sha256: &'static str,
+    manifest_sha256: &'static str,
+}
+
+// Set only from the reviewed signed release and its closed role inventory.
+const ORDINARY_BAKE_RELEASE: Option<OrdinaryBakeRelease> = None;
+
 const ORDINARY_BAKE_ROLES: &[&str] = &[
     "platform/scripts/native-ordinary-bake-capability.mjs",
     "platform/scripts/native-ordinary-bake-export-runner.mjs",
@@ -8960,6 +8969,17 @@ impl Payload {
     pub(crate) fn producer_sha256(&self) -> &str {
         &self.manifest.producer_sha256
     }
+    pub(crate) fn is_elected_ordinary_bake_release(&self) -> bool {
+        ORDINARY_BAKE_RELEASE.is_some_and(|release| {
+            self.manifest.mode == "release"
+                && self.manifest.official_signed
+                && self.manifest.redistribution_qualified
+                && self.manifest.source_commit == release.source_commit
+                && self.manifest.producer_sha256 == release.producer_sha256
+                && self.manifest_sha256 == release.manifest_sha256
+        })
+    }
+
     pub(crate) fn check_ordinary_bake_runtime(&self) -> Result<()> {
         if self.manifest.mode != "release" || !self.manifest.official_signed || !self.manifest.redistribution_qualified
             || !self.manifest.files.iter().any(|item| item.path == ORDINARY_BAKE_MARKER)
