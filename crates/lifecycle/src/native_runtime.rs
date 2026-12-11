@@ -42,6 +42,8 @@ pub fn selected_oex_format_v7_validation(resources: &Path, input_fd: i32, cancel
 #[path = "native_runtime_oex_materializer_protocol.rs"] mod oex_materializer_protocol;
 #[path = "native_runtime_oex_materializer.rs"] mod oex_materializer;
 #[path = "native_runtime_owner_channel.rs"] mod owner_channel;
+#[cfg(all(test, target_os = "macos"))]
+#[path = "native_runtime_ordinary_bake_proof.rs"] mod ordinary_bake_proof;
 #[cfg(all(feature = "workspace-v5-owner-validation", debug_assertions, target_os = "macos"))]
 #[path = "native_runtime_thumbnail_preview_trace.rs"] pub(crate) mod thumbnail_preview_trace;
 #[cfg(all(feature = "workspace-v5-owner-validation", debug_assertions))]
