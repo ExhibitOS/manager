@@ -520,22 +520,30 @@ final class ManagerModel: ObservableObject {
         guard let bridge, let context, let native, let authoring = retainedAuthoring, !authoring.selectedOex,
               authoring.matches(context: context, status: native), let document = exhibitions.state,
               let completed = publication.state?.completed, publication.completedMatches(completed, source: exhibitions),
-              publication.staticExportOwner(source: exhibitions) != nil, staticExport.canChooseExport,
-              !busy, !quitting, !pollingStatus, !connectedAuthoringRequestInFlight,
+              let owner = publication.staticExportOwner(source: exhibitions), staticExport.canChooseExport,
+              !publication.busy, !busy, !quitting, !pollingStatus, !connectedAuthoringRequestInFlight,
               !presentationPending, !hosting.busy, !hosting.running else { return }
         let retainedGeneration = retainedAuthoringGeneration
         let model = staticExport
+        let isCurrent: @MainActor () -> Bool = { [weak self, weak model] in
+            guard let self, let model, let currentNative = self.native, let saved = self.exhibitions.state else { return false }
+            return self.staticExport === model && self.bridge === bridge
+                && self.retainedAuthoringGeneration == retainedGeneration
+                && authoring.matches(context: self.context, status: currentNative)
+                && self.publication.staticExportOwner(source: self.exhibitions) == owner
+                && saved.revision == document.revision && saved.savedEditVersion == document.savedEditVersion
+                && saved.etag == document.etag && saved.draft?.document == document.draft?.document
+                && self.publication.completedMatches(completed, source: self.exhibitions)
+                && !self.publication.busy && !self.busy && !self.quitting
+                && !self.hosting.busy && !self.hosting.running
+        }
         do {
+            try await authoring.revalidate(context: { self.context }, status: { try await bridge.nativeStatus(context) },
+                                           current: isCurrent)
+            guard isCurrent(), !pollingStatus, !connectedAuthoringRequestInFlight,
+                  !presentationPending, model.canChooseExport else { return }
             let run = try NativeOrdinaryBakeRun(bridge: bridge, context: context, runtime: native, document: document,
-                                                completed: completed, output: output, cutoff: cutoff) { [weak self, weak model] in
-                guard let self, let model, let currentNative = self.native else { return false }
-                return self.staticExport === model && self.bridge === bridge
-                    && self.retainedAuthoringGeneration == retainedGeneration
-                    && authoring.matches(context: self.context, status: currentNative)
-                    && self.exhibitions.state?.revision == document.revision
-                    && self.publication.completedMatches(completed, source: self.exhibitions)
-                    && !self.busy && !self.quitting && !self.hosting.busy && !self.hosting.running
-            }
+                                                completed: completed, output: output, cutoff: cutoff, current: isCurrent)
             await model.performOrdinaryBake(run)
         } catch { failure = error as? BridgeFailure ?? BridgeFailure("NATIVE_STATIC_EXPORT_FAILED") }
     }
