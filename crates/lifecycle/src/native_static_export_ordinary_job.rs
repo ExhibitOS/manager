@@ -189,6 +189,21 @@ impl Peer {
         Ok(())
     }
 
+    pub(super) fn returned_capture(&self, selector: &Selector, base: &str) -> Result<Value> {
+        if selector != &self.current {
+            return Err(held());
+        }
+        let state = self.lock()?;
+        self.check()?;
+        if !matches!(&state.phase, Phase::Rasters(rasters) if rasters.has_returned(base)) {
+            return Err(held());
+        }
+        Ok(json!({
+            "format": 2, "ordinaryBake": self.current,
+            "capture": {"kind": "capture-returned", "baseManifestSha256": base}
+        }))
+    }
+
     pub(super) fn with_cancellation<T>(
         &self,
         inspect: impl FnOnce(&Cancellation) -> Result<T>,

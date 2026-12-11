@@ -153,6 +153,13 @@ impl Rasters {
         self.state = RasterState::Receiving(Vec::new());
         Ok(())
     }
+
+    pub(super) fn has_returned(&self, base: &str) -> bool {
+        base == self.base
+            && self.index == self.roster.len()
+            && self.outstanding.is_none()
+            && matches!(&self.state, RasterState::Receiving(bytes) if bytes.is_empty())
+    }
 }
 
 /// A pre-allocation record is tied to exactly one Start. Once either allocator
@@ -366,10 +373,13 @@ mod tests {
         assert!(batch.accept(&base, 0, 0, &[0, 1]).is_err());
         batch.accept(&base, 0, 2, &[2, 3]).unwrap();
         assert_eq!(batch.offer().unwrap(), Credit::Pending);
+        assert!(!batch.has_returned(&base));
         assert_eq!(batch.take_verified().unwrap(), (0, vec![0, 1, 2, 3]));
         assert!(batch.take_verified().is_none());
         assert!(batch.worker_write_returned(1).is_err());
         batch.worker_write_returned(0).unwrap();
+        assert!(batch.has_returned(&base));
+        assert!(!batch.has_returned(&"b".repeat(64)));
         assert_eq!(
             batch.offer().unwrap(),
             Credit::CaptureReturned {

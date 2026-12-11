@@ -4,6 +4,7 @@ use super::{
     DetailJournal, DetailStage, DetailStamp, DetailTree, DirectoryIdentity, DirectoryPin, File,
     InstallationController, Mutex, OsStr, Receipt, Result, bad, check_private_detail_directory,
     detail_stat_at, err, fs, installation_backup,
+    ordinary_job::Peer,
     ordinary_wire::{Selector, Source},
     profile_lock, promoted_identity, write_private_new,
 };
@@ -21,6 +22,7 @@ struct Terminal {
     version: u8,
     ordinary_bake: Selector,
     runtime_manifest_sha256: String,
+    base_manifest_sha256: String,
     workspace_id: String,
     tenant_id: String,
     principal_id: String,
@@ -42,6 +44,7 @@ impl Promotion {
         receipt: Receipt,
         tree: DetailTree,
         source: Source,
+        base_manifest_sha256: String,
         runtime_manifest_sha256: String,
         selector: Selector,
         journal: &DetailJournal,
@@ -51,6 +54,7 @@ impl Promotion {
                 version: 1,
                 ordinary_bake: selector,
                 runtime_manifest_sha256,
+                base_manifest_sha256,
                 workspace_id: journal.status.workspace_id.clone(),
                 tenant_id: journal.status.tenant_id.clone(),
                 principal_id: journal.status.principal_id.clone(),
@@ -123,6 +127,58 @@ impl Promotion {
     }
 }
 
+impl Terminal {
+    fn status_reply(&self, selector: &Selector) -> Result<serde_json::Value> {
+        let mut scope = self.ordinary_bake.clone();
+        let job = scope.job_id.take().ok_or_else(bad)?;
+        if !selector.valid(false)
+            || selector
+                .job_id
+                .as_ref()
+                .is_some_and(|expected| expected != &job)
+            || selector.attempt_id != scope.attempt_id
+            || selector.runtime_generation != scope.runtime_generation
+            || selector.kind != scope.kind
+        {
+            return Err(bad());
+        }
+        let receipt = &self.receipt;
+        Ok(serde_json::json!({
+            "format": 2,
+            "jobId": job,
+            "workspaceId": self.workspace_id,
+            "tenantId": self.tenant_id,
+            "principalId": self.principal_id,
+            "publicationId": receipt.publication_id,
+            "revisionSha256": receipt.revision_sha256,
+            "output": receipt.output,
+            "outputParentIdentity": self.output_parent_identity,
+            "state": "completed",
+            "ordinaryBake": scope,
+            "receipt": {
+                "publicationId": receipt.publication_id,
+                "revisionSha256": receipt.revision_sha256,
+                "indexSha256": receipt.index_sha256,
+                "manifestSha256": receipt.manifest_sha256,
+                "files": receipt.files,
+                "bytes": receipt.bytes,
+                "output": receipt.output,
+                "ordinaryBake": {
+                    "kind": scope.kind,
+                    "settlement": "complete",
+                    "runtimeManifestSha256": self.runtime_manifest_sha256,
+                    "baseManifestSha256": self.base_manifest_sha256,
+                    "bodySha256": self.source.body_sha256,
+                    "rootIdentity": {
+                        "device": self.root_identity.device.to_string(),
+                        "inode": self.root_identity.inode.to_string(),
+                    },
+                },
+            },
+        }))
+    }
+}
+
 impl Completed {
     fn recheck(&self, current: &impl Fn() -> Result<()>) -> Result<()> {
         let parent = self.parent.try_clone_file()?;
@@ -136,6 +192,37 @@ impl Completed {
         self.tree.recheck(&output, current)?;
         self.parent.check()?;
         self.output.check()
+    }
+
+    pub(crate) fn status(
+        &self,
+        controller: &InstallationController,
+        token: &str,
+        selector: &Selector,
+        current: &impl Fn() -> Result<()>,
+    ) -> Result<serde_json::Value> {
+        current()?;
+        let result = self.record.status_reply(selector)?;
+        controller.with_ordinary_bake_completion(token, &self.record, false)?;
+        self.recheck(current)?;
+        Ok(result)
+    }
+
+    pub(super) fn returned_capture(
+        &self,
+        controller: &InstallationController,
+        token: &str,
+        peer: &Peer,
+        selector: &Selector,
+        current: &impl Fn() -> Result<()>,
+    ) -> Result<serde_json::Value> {
+        current()?;
+        if selector != &self.record.ordinary_bake {
+            return Err(bad());
+        }
+        controller.with_ordinary_bake_completion(token, &self.record, false)?;
+        self.recheck(current)?;
+        peer.returned_capture(selector, &self.record.base_manifest_sha256)
     }
 
     /// Authorization comes from the live original owner and its stored result.
@@ -247,6 +334,7 @@ mod tests {
                     job_id: Some(Uuid::new_v4().to_string()),
                 },
                 runtime_manifest_sha256: "d".repeat(64),
+                base_manifest_sha256: "f".repeat(64),
                 workspace_id: Uuid::new_v4().to_string(),
                 tenant_id: Uuid::new_v4().to_string(),
                 principal_id: Uuid::new_v4().to_string(),
@@ -272,6 +360,19 @@ mod tests {
             },
         };
         assert!(completed.recheck(&|| Ok(())).is_ok());
+        let record = &completed.record;
+        let mut selector = record.ordinary_bake.clone();
+        let status = record.status_reply(&selector).unwrap();
+        assert_eq!(status["jobId"].as_str(), selector.job_id.as_deref());
+        assert!(status["ordinaryBake"].get("jobId").is_none());
+        assert_eq!(
+            status["receipt"]["ordinaryBake"]["baseManifestSha256"],
+            record.base_manifest_sha256
+        );
+        selector.job_id = None;
+        assert_eq!(record.status_reply(&selector).unwrap(), status);
+        selector.attempt_id = Uuid::new_v4().to_string();
+        assert!(record.status_reply(&selector).is_err());
         assert!(completed.recheck(&|| Err(bad())).is_err());
         fs::rename(&output_path, parent_path.join("original")).unwrap();
         create_detail_directory(&parent_file, name).unwrap();
