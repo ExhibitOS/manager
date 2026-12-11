@@ -2,6 +2,33 @@
 import Darwin
 import Foundation
 
+struct NativeOrdinaryBakeObserverRetirement {
+    private enum Phase { case exposed, requested, returned }
+    let baseManifestSHA256: String
+    private var phase = Phase.exposed
+
+    init(baseManifestSHA256: String) {
+        self.baseManifestSHA256 = baseManifestSHA256
+    }
+
+    var hasReturned: Bool { phase == .returned }
+
+    mutating func begin() throws -> Bool {
+        switch phase {
+        case .returned: return false
+        case .requested: throw BridgeFailure("NATIVE_STATIC_STOP_PENDING")
+        case .exposed:
+            phase = .requested
+            return true
+        }
+    }
+
+    mutating func accept(base: String) throws {
+        guard phase == .requested, base == baseManifestSHA256 else { throw BridgeFailure("NATIVE_STATIC_STOP_PENDING") }
+        phase = .returned
+    }
+}
+
 /// One original App owner. The caller retains this object (and therefore the
 /// original actor) whenever the operation cannot positively return.
 @MainActor
@@ -63,6 +90,7 @@ public final class NativeOrdinaryBakeRun {
     private var returned = false
     private var jobId: UUID?
     private var originalOffer: NativeOrdinaryBakeWire.ObserverOffer?
+    private var observerRetirement: NativeOrdinaryBakeObserverRetirement?
     private var localView: NativeOrdinaryBakeView?
     private var roster: [Raster] = []
     private var rasterCredit: NativeOrdinaryBakeWire.CaptureReply?
@@ -135,6 +163,7 @@ public final class NativeOrdinaryBakeRun {
 
         let offer = try await awaitOffer()
         originalOffer = offer
+        observerRetirement = NativeOrdinaryBakeObserverRetirement(baseManifestSHA256: offer.baseManifestSHA256)
         let local = try await readView(offer: offer)
         let plan = try qualifyPlan(worker: offer, local: local)
         for slot in plan.slots {
@@ -144,7 +173,7 @@ public final class NativeOrdinaryBakeRun {
         }
 
         let base = offer.baseManifestSHA256
-        _ = try await mutateCapture(.retireObserver(baseManifestSHA256: base), expecting: .observerRetired(base: base))
+        try await retireOriginalObserverIfNeeded()
         let first = try await mutateCapture(
             .settled(baseManifestSHA256: base, source: plan.source, plan: plan.projection, captures: roster.map(\.metadata)),
             expecting: .rasterCredit(base: base, index: 0, offset: 0)
@@ -170,7 +199,8 @@ public final class NativeOrdinaryBakeRun {
                 return recordReturn(.notAllocated)
             case .cancelled(let observed):
                 try matchStatus(observed)
-                guard jobId != nil else { throw Self.held }
+                guard jobId != nil, originalOffer == nil || observerRetirement?.hasReturned == true
+                else { throw Self.held }
                 return recordReturn(.cancelled)
             case .completed(let observed, let receipt):
                 guard let originalOffer else { throw Self.held }
@@ -180,6 +210,7 @@ public final class NativeOrdinaryBakeRun {
                 if jobId == nil { jobId = UUID(uuidString: observed.jobId) }
                 guard jobId != nil else { throw Self.held }
                 if !cancellationSpent {
+                    try await retireOriginalObserverIfNeeded()
                     try requireCurrent()
                     cancellationSpent = true
                     status = try await bridge.cancelOrdinaryBake(context, selector: selector, lifetime: lifetime)
@@ -201,6 +232,7 @@ public final class NativeOrdinaryBakeRun {
         }
         roster.removeAll()
         originalOffer = nil
+        observerRetirement = nil
         returned = true
         return disposition
     }
@@ -246,6 +278,21 @@ public final class NativeOrdinaryBakeRun {
         guard expected.accepts(reply) else { throw Self.held }
         pendingCaptureReturn = nil
         return reply
+    }
+
+    private func retireOriginalObserverIfNeeded() async throws {
+        guard let offer = originalOffer else { return }
+        guard localView == nil, var retirement = observerRetirement,
+              retirement.baseManifestSHA256 == offer.baseManifestSHA256 else { throw Self.held }
+        guard try retirement.begin() else { return }
+        observerRetirement = retirement
+
+        let base = offer.baseManifestSHA256
+        guard case .observerRetired(let returned) = try await mutateCapture(
+            .retireObserver(baseManifestSHA256: base), expecting: .observerRetired(base: base)
+        ) else { throw Self.held }
+        try retirement.accept(base: returned)
+        observerRetirement = retirement
     }
 
     private func awaitOffer() async throws -> NativeOrdinaryBakeWire.ObserverOffer {
@@ -372,7 +419,8 @@ public final class NativeOrdinaryBakeRun {
     private func qualifiedReceipt(_ status: NativeStaticExportStatus, _ receipt: NativeOrdinaryBakeWire.CompletedReceipt,
                                   offer: NativeOrdinaryBakeWire.ObserverOffer) throws -> NativeStaticExportReceipt {
         try matchStatus(status)
-        guard jobId != nil, localView == nil, outstandingChunk == nil, pendingCaptureReturn == nil,
+        guard jobId != nil, localView == nil, observerRetirement?.hasReturned == true,
+              outstandingChunk == nil, pendingCaptureReturn == nil,
               case .some(.captureReturned(let base)) = rasterCredit, base == offer.baseManifestSHA256,
               originalOffer?.baseManifestSHA256 == base, receipt.runtimeManifestSHA256 == manifest,
               receipt.baseManifestSHA256 == base, receipt.export.manifestSha256 != base,
