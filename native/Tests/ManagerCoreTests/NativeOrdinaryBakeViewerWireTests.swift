@@ -17,6 +17,21 @@ final class NativeOrdinaryBakeViewerWireTests: XCTestCase {
         XCTAssertThrowsError(try close.identifier(for: missingJob))
     }
 
+    func testViewerAllowsOnlyDedicatedDrainAfterTheEntireLineWasSent() {
+        let identifier = UUID().uuidString.lowercased()
+        let other = UUID().uuidString.lowercased()
+        let viewer = NativeOrdinaryBakeWire.LineOwner.viewer(identifier)
+        let selector = NativeOrdinaryBakeWire.LineOwner.selector
+
+        XCTAssertTrue(selector.permitsSelectorContinuation)
+        XCTAssertFalse(viewer.permitsSelectorContinuation)
+        XCTAssertFalse(selector.permitsViewerReplyDrain(identifier: identifier, written: 48, lineBytes: 48))
+        XCTAssertFalse(viewer.permitsViewerReplyDrain(identifier: identifier, written: 24, lineBytes: 48))
+        XCTAssertFalse(viewer.permitsViewerReplyDrain(identifier: identifier, written: 0, lineBytes: 0))
+        XCTAssertFalse(viewer.permitsViewerReplyDrain(identifier: other, written: 48, lineBytes: 48))
+        XCTAssertTrue(viewer.permitsViewerReplyDrain(identifier: identifier, written: 48, lineBytes: 48))
+    }
+
     func testViewerReplyAdmitsOnlyThePrivateEntryAndClosedTrue() throws {
         let revision = String(repeating: "a", count: 64)
         let viewer = UUID().uuidString.lowercased()

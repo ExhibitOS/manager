@@ -609,7 +609,7 @@ extension NativeBridge {
     private final class OrdinaryBakeLine {
         let id: UInt64
         let command: String
-        let viewerIdentifier: String?
+        let owner: NativeOrdinaryBakeWire.LineOwner
         let selectionToken: String
         let activeId: String
         let selector: NativeOrdinaryBakeSelector
@@ -619,10 +619,10 @@ extension NativeBridge {
         var damaged = false
 
         init(id: UInt64, command: String, context: Context, selector: NativeOrdinaryBakeSelector,
-             lifetime: NativeOrdinaryBakeLifetime, viewerIdentifier: String?, data: Data) {
+             lifetime: NativeOrdinaryBakeLifetime, owner: NativeOrdinaryBakeWire.LineOwner, data: Data) {
             self.id = id
             self.command = command
-            self.viewerIdentifier = viewerIdentifier
+            self.owner = owner
             selectionToken = context.selectionToken
             activeId = context.activeId
             self.selector = selector
@@ -699,8 +699,10 @@ extension NativeBridge {
         } catch {
             guard let line = ordinaryBakeLine, line.activeId == context.activeId,
                   line.selectionToken == context.selectionToken, line.selector == selector,
-                  line.command == operation.command, line.viewerIdentifier == identifier, line.lifetime === lifetime else { throw error }
-            while !line.damaged, line.written == line.data.count, ContinuousClock.now < lifetime.drainCutoff {
+                  line.command == operation.command, line.owner == .viewer(identifier), line.lifetime === lifetime else { throw error }
+            while !line.damaged,
+                  line.owner.permitsViewerReplyDrain(identifier: identifier, written: line.written, lineBytes: line.data.count),
+                  ContinuousClock.now < lifetime.drainCutoff {
                 do { return try finishOrdinaryBakeLine(line) }
                 catch {
                     guard ordinaryBakeLine === line, !line.damaged else { throw error }
@@ -714,7 +716,7 @@ extension NativeBridge {
     /// No payload is accepted here: a continuation can only finish the exact original bytes and receive their reply.
     func continueOrdinaryBakeLine(_ context: Context, selector: NativeOrdinaryBakeSelector,
                                   lifetime: NativeOrdinaryBakeLifetime, command: String) throws -> NativeOrdinaryBakeWire.Reply {
-        guard let line = ordinaryBakeLine, line.viewerIdentifier == nil,
+        guard let line = ordinaryBakeLine, line.owner.permitsSelectorContinuation,
               line.activeId == context.activeId, line.selectionToken == context.selectionToken,
               line.command == command, line.selector == selector, line.lifetime === lifetime, !line.damaged else {
             throw BridgeFailure("NATIVE_STATIC_STOP_PENDING")
@@ -741,7 +743,9 @@ extension NativeBridge {
         fields["selection_token"] = context.selectionToken
         let next = sequence + 1
         let data = try NativeOrdinaryBakeWire.line(command: command, id: next, fields: fields)
-        let line = OrdinaryBakeLine(id: next, command: command, context: context, selector: selector, lifetime: lifetime, viewerIdentifier: fields["static_viewer_id"] as? String, data: data)
+        let owner = (fields["static_viewer_id"] as? String).map(NativeOrdinaryBakeWire.LineOwner.viewer) ?? .selector
+        let line = OrdinaryBakeLine(id: next, command: command, context: context, selector: selector,
+                                    lifetime: lifetime, owner: owner, data: data)
         sequence = next
         ordinaryBakeLine = line
         return try finishOrdinaryBakeLine(line)

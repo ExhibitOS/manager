@@ -323,6 +323,17 @@ extension NativeOrdinaryBakeWire {
         }
     }
 
+    enum LineOwner: Equatable {
+        case selector
+        case viewer(String)
+
+        var permitsSelectorContinuation: Bool { self == .selector }
+
+        func permitsViewerReplyDrain(identifier: String, written: Int, lineBytes: Int) -> Bool {
+            self == .viewer(identifier) && lineBytes > 0 && written == lineBytes
+        }
+    }
+
     enum ViewerOperation {
         case open
         case close(viewerId: String)
