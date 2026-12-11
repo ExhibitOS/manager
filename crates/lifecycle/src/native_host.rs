@@ -1148,7 +1148,8 @@ impl Host {
             _ => None,
         };
         if let Some(token) = competing_effect
-            && self.exporter.ordinary_bake_held(token)?
+            && (self.ordinary_bake.as_ref().is_some_and(|job| !job.retired())
+                || self.exporter.ordinary_bake_held(token)?)
         {
             return Err(err("NATIVE_STATIC_STOP_PENDING"));
         }

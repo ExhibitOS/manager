@@ -15,7 +15,10 @@ use crate::{
     native_payload::OrdinaryBakeResources,
     native_runtime::{OrdinaryBakeAuthorityReply, OrdinaryBakeAuthoritySettlement},
 };
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 const WORKER_WINDOW: Duration = Duration::from_secs(720);
 
@@ -29,6 +32,7 @@ pub(crate) struct Work {
     scope: Selector,
     peer: Peer,
     gate: Arc<Mutex<()>>,
+    settlement_started: Arc<AtomicBool>,
     active: Option<Active>,
     deadline: Instant,
     expires_at_ms: u64,
@@ -40,6 +44,7 @@ pub(crate) struct Owner {
     scope: Selector,
     peer: Peer,
     gate: Arc<Mutex<()>>,
+    settlement_started: Arc<AtomicBool>,
 }
 
 pub(crate) enum Outcome {
@@ -108,10 +113,12 @@ impl Work {
             resources.manifest_sha256.clone(),
         )?;
         let gate = Arc::new(Mutex::new(()));
+        let settlement_started = Arc::new(AtomicBool::new(false));
         let owner = Owner {
             scope: scope.clone(),
             peer: peer.clone(),
             gate: gate.clone(),
+            settlement_started: settlement_started.clone(),
         };
         Ok((
             Self {
@@ -124,6 +131,7 @@ impl Work {
                 scope,
                 peer,
                 gate,
+                settlement_started,
                 active: Some(active),
                 deadline,
                 expires_at_ms,
@@ -238,6 +246,11 @@ impl Work {
                         &source.body_sha256,
                         &receipt.manifest_sha256,
                     );
+                    {
+                        let _gate = self.gate.lock().map_err(|_| bad())?;
+                        check()?;
+                        self.settlement_started.store(true, Ordering::Release);
+                    }
                     match session.ordinary_bake_authority(
                         &self.scope.runtime_generation,
                         &job,
@@ -292,15 +305,15 @@ impl Work {
         current: &impl Fn() -> Result<()>,
         retain: impl FnOnce(Outcome) -> Result<()>,
     ) -> Result<()> {
-        // A vanished worker or an unconfirmed turn is never itself a cancel.
-        if !self
-            .peer
-            .cancelled()
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
+        // A local cancellation covers the original Worker and file stage.
+        // An unused Prepare reservation expires in its original API session.
+        if !self.peer.cancelled().load(Ordering::Acquire) {
             return Err(error);
         }
         let commit = self.gate.lock().map_err(|_| bad())?;
+        if self.settlement_started.load(Ordering::Acquire) {
+            return Err(err("NATIVE_STATIC_STOP_PENDING"));
+        }
         current()?;
         self.rejoin_saved()?;
         let cancelled = self.peer.with_cancellation(|cancellation| {
@@ -329,6 +342,11 @@ impl Owner {
         &self.scope.runtime_generation
     }
 
+    pub(crate) fn publish_return(&self, publish: impl FnOnce() -> Result<()>) -> Result<()> {
+        let _commit = self.gate.lock().map_err(|_| bad())?;
+        publish()
+    }
+
     pub(crate) fn capture(
         &self,
         selector: &Selector,
@@ -355,7 +373,14 @@ impl Owner {
     ) -> Result<()> {
         let _commit = self.gate.lock().map_err(|_| bad())?;
         current()?;
+        if self.settlement_started() {
+            return Err(err("NATIVE_STATIC_STOP_PENDING"));
+        }
         self.peer.cancel(selector)
+    }
+
+    pub(crate) fn settlement_started(&self) -> bool {
+        self.settlement_started.load(Ordering::Acquire)
     }
 
     pub(crate) fn matches(&self, selector: &Selector) -> bool {

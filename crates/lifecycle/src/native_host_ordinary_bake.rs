@@ -21,6 +21,7 @@ fn held() -> crate::LifecycleError {
 
 enum Phase {
     Running,
+    Returning,
     Held,
     Returned(Outcome),
 }
@@ -79,14 +80,70 @@ impl Job {
             .is_ok_and(|phase| matches!(*phase, Phase::Returned(_)))
     }
 
-    fn retired(&self) -> bool {
+    fn worker_returned(&self) -> bool {
         self.worker
             .as_ref()
             .is_none_or(thread::JoinHandle::is_finished)
+    }
+
+    pub(super) fn retired(&self) -> bool {
+        self.worker_returned()
             && self
                 .phase
                 .lock()
                 .is_ok_and(|phase| matches!(*phase, Phase::Returned(_)))
+    }
+
+    fn status(
+        &self,
+        controller: &InstallationController,
+        selector: &Selector,
+        current: &impl Fn() -> Result<()>,
+    ) -> Result<Value> {
+        current()?;
+        let phase = self.phase.lock().map_err(|_| held())?;
+        match &*phase {
+            Phase::Running | Phase::Returning => Ok(self.admitted.clone()),
+            Phase::Held => Err(held()),
+            Phase::Returned(_) if !self.worker_returned() => Ok(self.admitted.clone()),
+            Phase::Returned(Outcome::Completed(completed)) => {
+                completed.status(controller, &self.token, selector, current)
+            }
+            Phase::Returned(Outcome::Cancelled(cancelled)) => {
+                cancelled.status(controller, &self.token, current)
+            }
+        }
+    }
+}
+
+impl SessionLease {
+    fn return_bake_session(&mut self, root: &Path, generation: &str) -> Result<()> {
+        let ready = self.session.as_mut().ok_or_else(held)?.status()?;
+        if ready.job_id.as_deref() != Some(generation)
+            || ready.state != "ready"
+            || !ready.readiness.ready
+            || ready.error_code.is_some()
+            || ready.failure_code.is_some()
+        {
+            return Err(held());
+        }
+        let mut state = self.shared.lock().map_err(|_| held())?;
+        if state.root.as_deref() != Some(root)
+            || state.session.is_some()
+            || state.stop_requested
+            || !state.runtime.as_ref().is_some_and(|before| {
+                before.job_id == ready.job_id
+                    && before.node_pid == ready.node_pid
+                    && before.postgres_pid == ready.postgres_pid
+                    && before.auxiliary_pid == ready.auxiliary_pid
+                    && before.ports == ready.ports
+            })
+        {
+            return Err(held());
+        }
+        state.runtime = Some(ready);
+        state.session = self.session.take();
+        Ok(())
     }
 }
 
@@ -139,6 +196,7 @@ impl Host {
         let worker_token = token.to_owned();
         let worker_root = root.clone();
         let generation = owner.generation().to_owned();
+        let worker_owner = owner.clone();
         let worker = thread::Builder::new()
             .name("ordinary-bake".into())
             .spawn(move || {
@@ -151,24 +209,39 @@ impl Host {
                         &generation,
                     )
                 };
+                let mut pending = None;
                 let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     work.run(
                         lease.session.as_mut().ok_or_else(held)?,
                         &current,
                         |outcome| {
-                            *worker_phase.lock().map_err(|_| held())? = Phase::Returned(outcome);
+                            let mut phase = worker_phase.lock().map_err(|_| held())?;
+                            if !matches!(*phase, Phase::Running) {
+                                return Err(held());
+                            }
+                            pending = Some(outcome);
+                            *phase = Phase::Returning;
                             Ok(())
                         },
                     )
                 }));
-                if !matches!(run, Ok(Ok(())))
-                    && let Ok(mut phase) = worker_phase.lock()
-                    && matches!(*phase, Phase::Running)
-                {
+                let published = matches!(run, Ok(Ok(())))
+                    && worker_owner
+                        .publish_return(|| {
+                            current()?;
+                            let outcome = pending.take().ok_or_else(held)?;
+                            lease.return_bake_session(&worker_root, &generation)?;
+                            let mut phase = worker_phase.lock().map_err(|_| held())?;
+                            if !matches!(*phase, Phase::Returning) {
+                                return Err(held());
+                            }
+                            *phase = Phase::Returned(outcome);
+                            Ok(())
+                        })
+                        .is_ok();
+                if !published && let Ok(mut phase) = worker_phase.lock() {
                     *phase = Phase::Held;
                 }
-                // Return the same original Runtime after owned Worker return.
-                drop(lease);
             })
             .map_err(|_| held())?;
         self.ordinary_bake = Some(Job {
@@ -207,25 +280,13 @@ impl Host {
             return Err(held());
         }
         match followup {
-            Followup::Status(_) => {
-                let phase = job.phase.lock().map_err(|_| held())?;
-                match &*phase {
-                    Phase::Running => Ok(job.admitted.clone()),
-                    Phase::Held => Err(held()),
-                    Phase::Returned(Outcome::Completed(completed)) => {
-                        completed.status(&self.controller, token, &selector, &current)
-                    }
-                    Phase::Returned(Outcome::Cancelled(cancelled)) => {
-                        cancelled.status(&self.controller, token, &current)
-                    }
-                }
-            }
+            Followup::Status(_) => job.status(&self.controller, &selector, &current),
             Followup::Capture(_, capture) => {
                 let phase = job.phase.lock().map_err(|_| held())?;
                 match &*phase {
                     Phase::Running => job.owner.capture(&selector, capture),
                     Phase::Returned(Outcome::Completed(completed))
-                        if matches!(capture, Capture::Offer) =>
+                        if job.worker_returned() && matches!(capture, Capture::Offer) =>
                     {
                         job.owner.read_returned_capture(
                             completed,
@@ -239,14 +300,26 @@ impl Host {
                 }
             }
             Followup::Cancel(_) => {
-                job.owner.cancel(&selector, &|| {
+                if !selector.valid(true) {
+                    return Err(held());
+                }
+                let decision = job.owner.cancel(&selector, &|| {
                     current()?;
                     if !matches!(*job.phase.lock().map_err(|_| held())?, Phase::Running) {
                         return Err(held());
                     }
                     Ok(())
-                })?;
-                Ok(job.admitted.clone())
+                });
+                if let Err(error) = decision {
+                    let already_returning = matches!(
+                        *job.phase.lock().map_err(|_| held())?,
+                        Phase::Returning | Phase::Returned(_)
+                    );
+                    if !already_returning && !job.owner.settlement_started() {
+                        return Err(error);
+                    }
+                }
+                job.status(&self.controller, &selector, &current)
             }
         }
     }
