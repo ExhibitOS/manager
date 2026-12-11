@@ -8,7 +8,7 @@ final class NativeOrdinaryBakeViewerPresentation: Identifiable {
     private enum Phase { case unmounted, mounted, retiring, detaching, returned, held }
 
     let entry: NativeStaticViewerEntry
-    var id: String { entry.id }
+    nonisolated let id: String
 
     private var phase = Phase.unmounted
     private var view: WKWebView?
@@ -18,6 +18,7 @@ final class NativeOrdinaryBakeViewerPresentation: Identifiable {
 
     init(entry: NativeStaticViewerEntry) {
         self.entry = entry
+        self.id = entry.id
     }
 
     var isRetiring: Bool { phase == .retiring }

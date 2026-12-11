@@ -1068,6 +1068,21 @@ struct ManagerView: View {
         }
     }
     private var workbenchActive: Bool { model.presentation?.step == .select || model.presentation?.step == .preview }
+    private var publicationPane: NativePublicationView {
+        let bake: (@MainActor (NativePublicationCompleted, StaticExportOwner, URL) async -> Void)?
+        if model.offersOrdinaryBake {
+            bake = { completed, owner, output in
+                await bakeStaticPublication(completed, owner, output)
+            }
+        } else {
+            bake = nil
+        }
+        return NativePublicationView(model: model.publication, source: model.exhibitions, staticExport: model.staticExport,
+                                     hosting: model.hosting, ready: model.ready, mode: model.presentation?.mode ?? .beginner,
+                                     bake: bake, preview: { model.change(step: .preview) },
+                                     connect: { await model.connectPersonalAuthoring() })
+    }
+
     @ViewBuilder private var content: some View {
         switch model.presentation?.step ?? .prepare {
         case .prepare:
@@ -1112,10 +1127,7 @@ struct ManagerView: View {
         case .select, .preview:
             EmptyView() // The same mounted workbench above owns both purposes.
         case .publish:
-            NativePublicationView(model: model.publication, source: model.exhibitions, staticExport: model.staticExport,
-                                  hosting: model.hosting, ready: model.ready, mode: model.presentation?.mode ?? .beginner,
-                                  bake: model.offersOrdinaryBake ? bakeStaticPublication : nil,
-                                  preview: { model.change(step: .preview) }, connect: { await model.connectPersonalAuthoring() })
+            publicationPane
         }
         if !model.jobs.isEmpty {
             GroupBox("작업 기록") {

@@ -523,7 +523,7 @@ struct NativeStaticExportView: View {
     let completed: NativePublicationCompleted?
     let owner: StaticExportOwner?
     let ready: Bool
-    let bake: ((NativePublicationCompleted, StaticExportOwner, URL) async -> Void)?
+    let bake: (@MainActor (NativePublicationCompleted, StaticExportOwner, URL) async -> Void)?
     let inspectBudget: (NativePublicationCompleted) async throws -> DocumentValue
     let isCurrent: (NativePublicationCompleted, StaticExportOwner) -> Bool
     var body: some View {
