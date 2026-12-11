@@ -311,12 +311,16 @@ impl Capture {
                 if frame.data.is_empty()
                     || frame.data.len() > CHUNK_LIMIT.div_ceil(3) * 4
                     || !hash_valid(&frame.base_manifest_sha256)
+                    || frame.index as usize >= ROSTER_ENTRIES
                     || frame.offset >= RESOURCE_LIMIT
                 {
                     return Err(INVALID);
                 }
                 let data = STANDARD.decode(&frame.data).map_err(|_| INVALID)?;
-                if data.len() > CHUNK_LIMIT || STANDARD.encode(&data) != frame.data {
+                if data.len() > CHUNK_LIMIT
+                    || frame.offset + data.len() as u64 > RESOURCE_LIMIT
+                    || STANDARD.encode(&data) != frame.data
+                {
                     return Err(INVALID);
                 }
                 Ok(Self::RasterChunk {
@@ -379,6 +383,12 @@ mod tests {
         assert!(read(bad).is_err());
         bad = admitted.clone();
         bad["document"] = serde_json::Value::Null;
+        assert!(read(bad).is_err());
+        bad = admitted.clone();
+        bad["capture"]["index"] = json!(64);
+        assert!(read(bad).is_err());
+        bad = admitted.clone();
+        bad["capture"]["offset"] = json!(RESOURCE_LIMIT - 1);
         assert!(read(bad).is_err());
         bad = admitted;
         bad["ordinaryBake"].as_object_mut().unwrap().remove("jobId");
