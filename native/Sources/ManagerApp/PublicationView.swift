@@ -377,6 +377,7 @@ struct NativePublicationView: View {
     let ready: Bool
     let mode: Mode
     let bake: (@MainActor (NativePublicationCompleted, StaticExportOwner, URL) async -> Void)?
+    let openBakeViewer: (@MainActor () async -> Void)?
     let preview: () -> Void
     let connect: () async -> Void
     @State private var releaseCandidate: NativePublicationCompleted?
@@ -443,7 +444,7 @@ struct NativePublicationView: View {
                 model.completedMatches(completed, source: source) ? completed : nil
             }, owner: model.staticExportOwner(source: source),
                 ready: ready && !model.busy && !hosting.running && !hosting.busy,
-                bake: bake, inspectBudget: { try await model.preparedViewerBudget($0, source: source) },
+                bake: bake, openBakeViewer: openBakeViewer, inspectBudget: { try await model.preparedViewerBudget($0, source: source) },
                 isCurrent: { completed, owner in
                     !model.busy && model.state?.pending == nil && !hosting.running && !hosting.busy
                         && model.staticExportOwner(source: source) == owner && model.completedMatches(completed, source: source)

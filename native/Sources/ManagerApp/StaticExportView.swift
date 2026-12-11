@@ -393,13 +393,15 @@ final class StaticExportModel: ObservableObject {
         }
     }
 
-    // Dormant until the mounted Host advertises the reviewed Viewer route.
-    // The returned Entry is never projected into the legacy Viewer binding.
+    var canOpenOrdinaryBakeViewer: Bool {
+        !choosing && !hasUnsettledExport && !readingExportStatus && !openingViewer && !closingViewer
+            && viewerReservation == nil && ordinaryBakeResult?.run.canOpenVerifiedViewer == true
+    }
+
     func showOrdinaryBakeViewer(cutoff: ContinuousClock.Instant,
                                 localRetirementBudget: Duration, helperCloseBudget: Duration) async {
-        guard !hasUnsettledExport, !openingViewer, !closingViewer, viewerReservation == nil,
-              ordinaryBakeViewerOwner == nil, localRetirementBudget > .zero, helperCloseBudget > .zero,
-              let result = ordinaryBakeResult, result.run.completedResultIsCurrent else { return }
+        guard canOpenOrdinaryBakeViewer, localRetirementBudget > .zero, helperCloseBudget > .zero,
+              let result = ordinaryBakeResult else { return }
         let run = result.run
         ordinaryBakeViewerOwner = run
         ordinaryBakeViewerCloseBudget = (localRetirementBudget, helperCloseBudget)
@@ -449,7 +451,7 @@ final class StaticExportModel: ObservableObject {
             && ordinaryBakeViewerOwner?.closableViewerID != nil
     }
 
-    // The future Viewer action can close a returned Entry whose presentation
+    // An explicit Close can return an Entry whose presentation
     // was refused. An unconfirmed Open has no ID and remains held.
     func closeUnpresentedOrdinaryBakeViewer() async {
         guard canCloseUnpresentedOrdinaryBakeViewer, let id = ordinaryBakeViewerOwner?.closableViewerID else { return }
@@ -524,6 +526,7 @@ struct NativeStaticExportView: View {
     let owner: StaticExportOwner?
     let ready: Bool
     let bake: (@MainActor (NativePublicationCompleted, StaticExportOwner, URL) async -> Void)?
+    let openBakeViewer: (@MainActor () async -> Void)?
     let inspectBudget: (NativePublicationCompleted) async throws -> DocumentValue
     let isCurrent: (NativePublicationCompleted, StaticExportOwner) -> Bool
     var body: some View {
@@ -573,6 +576,15 @@ struct NativeStaticExportView: View {
                 Label("그림자를 베이크한 전시 파일 저장 완료", systemImage: "checkmark.circle")
                 Text("파일 \(receipt.files)개 · \(ByteCountFormatter.string(fromByteCount: Int64(receipt.bytes), countStyle: .file))")
                 Text(receipt.output).textSelection(.enabled)
+                if let openBakeViewer, model.canOpenOrdinaryBakeViewer {
+                    Button("그림자를 베이크한 전시 열기") { Task { await openBakeViewer() } }
+                }
+            }
+            if model.retainsOrdinaryBakeViewer && model.openingViewer {
+                ProgressView("그림자를 베이크한 전시를 확인하고 있습니다…")
+            }
+            if model.canCloseUnpresentedOrdinaryBakeViewer {
+                Button("그림자를 베이크한 전시 닫기") { Task { await model.closeUnpresentedOrdinaryBakeViewer() } }
             }
             if let value = model.settledStatus {
                 if value.state == "completed", let receipt = value.receipt, value.hasMatchingReceipt(receipt) {

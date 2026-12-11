@@ -167,6 +167,11 @@ public final class NativeOrdinaryBakeRun {
         return true
     }
 
+    public var canOpenVerifiedViewer: Bool {
+        guard case .idle = viewerState else { return false }
+        return completedResultIsCurrent && viewerSessionIsCurrent() && verifiedViewerReceipt != nil && jobId != nil
+    }
+
     public var originalViewerID: String? {
         switch viewerState {
         case .idle, .opening: nil
@@ -183,11 +188,8 @@ public final class NativeOrdinaryBakeRun {
         closableViewerID != nil && completedResultIsCurrent
     }
 
-    /// The caller arms this only for the mounted, physically returning Host
-    /// Viewer route. Until then no ordinary UI action invokes this method.
     public func openVerifiedViewer(cutoff: ContinuousClock.Instant) async throws -> NativeStaticViewerEntry {
-        guard case .idle = viewerState, completedResultIsCurrent, viewerSessionIsCurrent(),
-              let receipt = verifiedViewerReceipt, jobId != nil, matchesReturnedRoot(receipt),
+        guard canOpenVerifiedViewer, let receipt = verifiedViewerReceipt, matchesReturnedRoot(receipt),
               ContinuousClock.now < cutoff else { throw Self.held }
         try Task.checkCancellation()
         viewerState = .opening

@@ -213,7 +213,7 @@ final class ManagerModel: ObservableObject {
             && accountPassword.count >= 12 && accountPassword.utf8.count <= 1024
             && accountPassword.unicodeScalars.allSatisfy { !CharacterSet.controlCharacters.contains($0) }
     }
-    var canStop: Bool { !connectedAuthoringRequestInFlight && !busy && !quitting && !finalizingRestoration && !exhibitions.oexImport.busy && (runtimeBusy || native?.runtime?.hasOwnedProcesses == true) }
+    var canStop: Bool { !connectedAuthoringRequestInFlight && !staticExport.retainsOrdinaryBakeViewer && !busy && !quitting && !finalizingRestoration && !exhibitions.oexImport.busy && (runtimeBusy || native?.runtime?.hasOwnedProcesses == true) }
 
     init(preview: Presentation? = nil) { if let preview { selection.refresh(preview) } }
 
@@ -269,13 +269,13 @@ final class ManagerModel: ObservableObject {
         }
     }
     private func connectPersonalAuthoringAllowed(revalidateExisting: Bool) async {
-        guard !exhibitions.oexImport.busy, !exhibitions.catalogThumbnailSaving else { return }
+        guard !staticExport.retainsOrdinaryBakeViewer, !exhibitions.oexImport.busy, !exhibitions.catalogThumbnailSaving else { return }
         let jobID = native?.runtime?.jobId
         while let connection = authoringConnection {
             await connection.task.value
             if connection.jobID == jobID { return }
         }
-        guard !Task.isCancelled, native?.runtime?.jobId == jobID,
+        guard !Task.isCancelled, native?.runtime?.jobId == jobID, !staticExport.retainsOrdinaryBakeViewer,
               !busy, !quitting, ready, !exhibitions.oexImport.busy else { return }
         // This shared workspace connection belongs to the model, not whichever
         // screen's .task first asked for it. New screens join the same operation.
@@ -568,6 +568,16 @@ final class ManagerModel: ObservableObject {
         } catch { failure = error as? BridgeFailure ?? BridgeFailure("NATIVE_STATIC_EXPORT_FAILED") }
     }
 
+    func openOrdinaryBakeViewer() async {
+        guard offersOrdinaryBake, staticExport.canOpenOrdinaryBakeViewer, !authoringHealthPending,
+              authoringConnection == nil, !pollingStatus, !connectedAuthoringRequestInFlight,
+              !presentationPending, !pendingRestoration, !busy, !quitting, !publication.busy, !hosting.busy, !hosting.running else { return }
+        // The helper may wait 30 seconds for its original listener's Ready,
+        // after verifying the output. Local and Helper retirement are independent.
+        await staticExport.showOrdinaryBakeViewer(cutoff: ContinuousClock.now.advanced(by: .seconds(45)),
+                                                  localRetirementBudget: .seconds(10), helperCloseBudget: .seconds(10))
+    }
+
     func prepareAndStart() async {
         guard canStart, let bridge, let context else { return }
         busy = true; failure = nil
@@ -587,7 +597,8 @@ final class ManagerModel: ObservableObject {
     }
 
     func stop() async {
-        guard !connectedAuthoringRequestInFlight, !busy, !exhibitions.oexImport.busy, let bridge, let context else { return }
+        guard !connectedAuthoringRequestInFlight, !staticExport.retainsOrdinaryBakeViewer,
+              !busy, !exhibitions.oexImport.busy, let bridge, let context else { return }
         invalidateRetainedAuthoring()
         busy = true; failure = nil; startAfterPrepare = false
         defer { busy = false }
@@ -766,6 +777,10 @@ final class ManagerModel: ObservableObject {
 
     func stopForQuit() async -> Bool {
         guard !connectedAuthoringRequestInFlight else { return false }
+        guard !staticExport.retainsOrdinaryBakeViewer else {
+            failure = BridgeFailure("NATIVE_STATIC_STOP_PENDING")
+            return false
+        }
         quitting = true; startAfterPrepare = false
         defer { quitting = false }
         while busy || exhibitions.oexImport.busy { try? await Task.sleep(for: .milliseconds(100)) }
@@ -1070,16 +1085,19 @@ struct ManagerView: View {
     private var workbenchActive: Bool { model.presentation?.step == .select || model.presentation?.step == .preview }
     private var publicationPane: NativePublicationView {
         let bake: (@MainActor (NativePublicationCompleted, StaticExportOwner, URL) async -> Void)?
+        let openBakeViewer: (@MainActor () async -> Void)?
         if model.offersOrdinaryBake {
+            openBakeViewer = { await model.openOrdinaryBakeViewer() }
             bake = { completed, owner, output in
                 await bakeStaticPublication(completed, owner, output)
             }
         } else {
             bake = nil
+            openBakeViewer = nil
         }
         return NativePublicationView(model: model.publication, source: model.exhibitions, staticExport: model.staticExport,
                                      hosting: model.hosting, ready: model.ready, mode: model.presentation?.mode ?? .beginner,
-                                     bake: bake, preview: { model.change(step: .preview) },
+                                     bake: bake, openBakeViewer: openBakeViewer, preview: { model.change(step: .preview) },
                                      connect: { await model.connectPersonalAuthoring() })
     }
 
