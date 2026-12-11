@@ -329,9 +329,23 @@ final class StaticExportModel: ObservableObject {
         failure = nil
         do {
             switch try await run.perform() {
-            case .notAllocated: break
+            case .notAllocated, .cancelled: break
             case .completed(let receipt): ordinaryBakeReceipt = receipt
             }
+        } catch {
+            failure = error as? BridgeFailure ?? BridgeFailure("NATIVE_STATIC_STOP_PENDING")
+        }
+        if !run.holdsOriginalOwner { ordinaryBakeOwner = nil }
+    }
+
+    func cancelHeldOrdinaryBake() async {
+        guard let run = ordinaryBakeOwner else { return }
+        do {
+            switch try await run.cancelAfterLocalRetirement() {
+            case .notAllocated, .cancelled: break
+            case .completed(let receipt): ordinaryBakeReceipt = receipt
+            }
+            failure = nil
         } catch {
             failure = error as? BridgeFailure ?? BridgeFailure("NATIVE_STATIC_STOP_PENDING")
         }

@@ -80,6 +80,35 @@ final class NativeOrdinaryBakeWireTests: XCTestCase {
         for reply in invalid {
             XCTAssertThrowsError(try NativeOrdinaryBakeWire.replyEnvelope(data(reply), id: 7), reply)
         }
+        try readyCapabilityFixture()
+    }
+
+    private func readyCapabilityFixture() throws {
+        let generation = UUID().uuidString.lowercased()
+        let manifest = String(repeating: "a", count: 64)
+        let ports = ["web": 21553, "api": 21554, "database": 21555]
+        let capability = ["kind": NativeOrdinaryBakeSelector.mode, "runtimeGeneration": generation,
+                          "runtimeManifestSha256": manifest]
+        var status: [String: Any] = [
+            "busy": false, "operation": "status", "accountRequired": false,
+            "configuration": ["kind": "personal", "ports": ports, "manifestSha256": manifest],
+            "runtime": ["jobId": generation, "state": "ready", "ports": ports,
+                        "readiness": ["ready": true], "exits": [String: Int](), "logTruncated": false],
+        ]
+        func supports() throws -> Bool {
+            let data = try JSONSerialization.data(withJSONObject: status)
+            return try JSONDecoder().decode(NativeHostStatus.self, from: data).supportsOrdinaryBake
+        }
+        XCTAssertFalse(try supports())
+        status["ordinaryBake"] = capability
+        XCTAssertTrue(try supports())
+        status["ordinaryBake"] = capability.merging(["runtimeGeneration": UUID().uuidString.lowercased()]) { _, wrong in wrong }
+        XCTAssertFalse(try supports())
+        status["ordinaryBake"] = ["kind": NativeOrdinaryBakeSelector.mode, "runtimeGeneration": generation,
+                                 "runtimeManifestSha256": manifest, "extra": "not-advertised"]
+        XCTAssertFalse(try supports())
+        status["ordinaryBake"] = true
+        XCTAssertFalse(try supports())
     }
 
     func testOriginalCutoffAndInvalidatedOwnerPreventWrites() throws {
@@ -153,6 +182,15 @@ final class NativeOrdinaryBakeWireTests: XCTestCase {
         proof["rootIdentity"] = ["device": "1", "inode": "02"]
         receipt["ordinaryBake"] = proof
         status["receipt"] = receipt
+        XCTAssertThrowsError(try read())
+        status["state"] = "cancelled"
+        status["receipt"] = NSNull()
+        status["errorCode"] = "NATIVE_STATIC_CANCELLED"
+        guard case .cancelled = try read() else { return XCTFail("Expected exact cancellation proof") }
+        status["errorCode"] = "NATIVE_TIMEOUT"
+        XCTAssertThrowsError(try read())
+        status["errorCode"] = "NATIVE_STATIC_CANCELLED"
+        status.removeValue(forKey: "receipt")
         XCTAssertThrowsError(try read())
     }
 

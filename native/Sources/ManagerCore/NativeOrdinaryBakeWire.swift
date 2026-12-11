@@ -281,6 +281,7 @@ extension NativeOrdinaryBakeWire {
     enum StatusReply: Sendable {
         case notAllocated
         case admitted(NativeStaticExportStatus, retainedReceipt: CompletedReceipt?)
+        case cancelled(NativeStaticExportStatus)
         case completed(NativeStaticExportStatus, CompletedReceipt)
 
         init(_ data: Data, selector: NativeOrdinaryBakeSelector) throws {
@@ -305,6 +306,12 @@ extension NativeOrdinaryBakeWire {
                   selector.jobId.map({ status.jobId == $0 }) ?? true,
                   NativeOrdinaryBakeSelector.isCanonicalID(status.publicationId), NativeOrdinaryBakeWire.isSHA256(status.revisionSha256),
                   status.output.hasPrefix("/"), status.privateEditor != true, status.roomIndirect == nil else { throw NativeOrdinaryBakeWire.protocolFailure }
+            if status.state == "cancelled" {
+                guard fields["receipt"] == .null, status.receipt == nil, status.errorCode == "NATIVE_STATIC_CANCELLED"
+                else { throw NativeOrdinaryBakeWire.protocolFailure }
+                self = .cancelled(status)
+                return
+            }
             if status.state == "completed" {
                 guard status.errorCode == nil, let receipt = fields["receipt"] else { throw NativeOrdinaryBakeWire.protocolFailure }
                 self = .completed(status, try CompletedReceipt(receipt, status: status))

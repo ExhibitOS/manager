@@ -8,6 +8,7 @@ import Foundation
 public final class NativeOrdinaryBakeRun {
     public enum Disposition: Sendable {
         case notAllocated
+        case cancelled
         case completed(NativeStaticExportReceipt)
     }
 
@@ -57,6 +58,8 @@ public final class NativeOrdinaryBakeRun {
     private let current: @MainActor () -> Bool
 
     private var spent = false
+    private var working = false
+    private var cancellationSpent = false
     private var returned = false
     private var jobId: UUID?
     private var originalOffer: NativeOrdinaryBakeWire.ObserverOffer?
@@ -112,16 +115,8 @@ public final class NativeOrdinaryBakeRun {
         guard !spent else { throw Self.held }
         try requireCurrent()
         spent = true
-        defer {
-            if returned {
-                for index in roster.indices {
-                    let count = roster[index].data.count
-                    roster[index].data.resetBytes(in: 0..<count)
-                }
-                roster.removeAll()
-                originalOffer = nil
-            }
-        }
+        working = true
+        defer { working = false }
         let started = try await bridge.startOrdinaryBake(
             context, selector: selector, lifetime: lifetime, publicationId: publication.publicationId, output: output,
             outputParentIdentity: parentIdentity, savedHead: savedHead
@@ -129,8 +124,7 @@ public final class NativeOrdinaryBakeRun {
         try requireCurrent()
         switch started {
         case .notAllocated:
-            returned = true
-            return .notAllocated
+            return recordReturn(.notAllocated)
         case .admitted(let status, _) where status.running:
             try matchStatus(status)
             guard let job = UUID(uuidString: status.jobId) else { throw Self.held }
@@ -157,8 +151,58 @@ public final class NativeOrdinaryBakeRun {
         )
         try await sendRasters(first: first, base: base)
         let result = try await awaitReceipt(offer: offer)
+        return recordReturn(.completed(result))
+    }
+
+    /// One explicit follow-up after the local view positively returned (or no
+    /// view was ever created). A held pipe admits no new request here.
+    public func cancelAfterLocalRetirement() async throws -> Disposition {
+        guard spent, !returned, !working, localView == nil else { throw Self.held }
+        try requireCurrent()
+        working = true
+        defer { working = false }
+
+        var status = try await readStatus()
+        while true {
+            switch status {
+            case .notAllocated:
+                guard jobId == nil, !cancellationSpent else { throw Self.held }
+                return recordReturn(.notAllocated)
+            case .cancelled(let observed):
+                try matchStatus(observed)
+                guard jobId != nil else { throw Self.held }
+                return recordReturn(.cancelled)
+            case .completed(let observed, let receipt):
+                guard let originalOffer else { throw Self.held }
+                return recordReturn(.completed(try qualifiedReceipt(observed, receipt, offer: originalOffer)))
+            case .admitted(let observed, _) where observed.running:
+                try matchStatus(observed)
+                if jobId == nil { jobId = UUID(uuidString: observed.jobId) }
+                guard jobId != nil else { throw Self.held }
+                if !cancellationSpent {
+                    try requireCurrent()
+                    cancellationSpent = true
+                    status = try await bridge.cancelOrdinaryBake(context, selector: selector, lifetime: lifetime)
+                    try requireCurrent()
+                } else {
+                    try await Task.sleep(for: .milliseconds(200))
+                    status = try await readStatus()
+                }
+            default:
+                throw Self.held
+            }
+        }
+    }
+
+    private func recordReturn(_ disposition: Disposition) -> Disposition {
+        for index in roster.indices {
+            let count = roster[index].data.count
+            roster[index].data.resetBytes(in: 0..<count)
+        }
+        roster.removeAll()
+        originalOffer = nil
         returned = true
-        return .completed(result)
+        return disposition
     }
 
     private var selector: NativeOrdinaryBakeSelector {
@@ -304,26 +348,37 @@ public final class NativeOrdinaryBakeRun {
         guard case .some(.captureReturned(let replyBase)) = rasterCredit, replyBase == base else { throw Self.held }
     }
 
+    private func readStatus() async throws -> NativeOrdinaryBakeWire.StatusReply {
+        try requireCurrent()
+        let reply = try await bridge.ordinaryBakeStatus(context, selector: selector, lifetime: lifetime)
+        try requireCurrent()
+        return reply
+    }
+
     private func awaitReceipt(offer: NativeOrdinaryBakeWire.ObserverOffer) async throws -> NativeStaticExportReceipt {
         while true {
-            try requireCurrent()
-            let reply = try await bridge.ordinaryBakeStatus(context, selector: selector, lifetime: lifetime)
-            try requireCurrent()
-            switch reply {
+            switch try await readStatus() {
             case .admitted(let status, _) where status.running:
                 try matchStatus(status)
                 try await Task.sleep(for: .milliseconds(250))
             case .completed(let status, let receipt):
-                try matchStatus(status)
-                guard originalOffer?.baseManifestSHA256 == offer.baseManifestSHA256,
-                      receipt.runtimeManifestSHA256 == manifest, receipt.baseManifestSHA256 == offer.baseManifestSHA256,
-                      receipt.export.manifestSha256 != offer.baseManifestSHA256, receipt.bodySHA256 == offer.source.bodySHA256, receipt.export.indexSha256 == offer.source.indexSHA256,
-                      matchesReturnedRoot(receipt) else { throw Self.held }
-                return receipt.export
+                return try qualifiedReceipt(status, receipt, offer: offer)
             default:
                 throw Self.held
             }
         }
+    }
+
+    private func qualifiedReceipt(_ status: NativeStaticExportStatus, _ receipt: NativeOrdinaryBakeWire.CompletedReceipt,
+                                  offer: NativeOrdinaryBakeWire.ObserverOffer) throws -> NativeStaticExportReceipt {
+        try matchStatus(status)
+        guard jobId != nil, localView == nil, outstandingChunk == nil, pendingCaptureReturn == nil,
+              case .some(.captureReturned(let base)) = rasterCredit, base == offer.baseManifestSHA256,
+              originalOffer?.baseManifestSHA256 == base, receipt.runtimeManifestSHA256 == manifest,
+              receipt.baseManifestSHA256 == base, receipt.export.manifestSha256 != base,
+              receipt.bodySHA256 == offer.source.bodySHA256, receipt.export.indexSha256 == offer.source.indexSHA256,
+              matchesReturnedRoot(receipt) else { throw Self.held }
+        return receipt.export
     }
 
     private func matchesReturnedRoot(_ receipt: NativeOrdinaryBakeWire.CompletedReceipt) -> Bool {
