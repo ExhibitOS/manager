@@ -7,14 +7,273 @@ use super::{
     ordinary_wire::{Settled, Source},
     uuid,
 };
+
+use super::{
+    DetailTree, Instant, Receipt, detail_nonblocking, ordinary_stage::verify_final,
+    owned_child_group_absent, wait_detail_child,
+};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::process::Child;
 use std::process::ChildStdin;
 
 const CONTROL: usize = 4096;
 const STAGE: usize = 1024;
 const PLAN: usize = 2 * 1024 * 1024;
 const RASTER: usize = 25 * 1024 * 1024;
+
+pub(super) struct Observer<'a> {
+    pub(super) base_sha256: &'a str,
+    pub(super) source: &'a Source,
+    pub(super) origin: &'a str,
+    pub(super) cookie: &'a str,
+    pub(super) plan_sha256: &'a str,
+    pub(super) plan: &'a [u8],
+}
+
+/// A pending capture stays behind the original App/Helper session. The
+/// implementation waits on that job's private state, never on a new opener.
+pub(super) trait Owner {
+    fn offer_and_wait_for_app_return(&mut self, observer: Observer<'_>) -> Result<()>;
+    fn observer_returned(&mut self, base: &str) -> Result<Settled>;
+    fn next_verified_raster(&mut self, index: usize) -> Result<Vec<u8>>;
+    fn raster_written(&mut self, index: usize) -> Result<()>;
+    fn persist_verified_staging(&mut self, receipt: &Receipt) -> Result<()>;
+    fn settle_original_session(
+        &mut self,
+        receipt: &Receipt,
+        source: &Source,
+        reservation: &str,
+        deadline: Instant,
+    ) -> Result<()>;
+}
+
+pub(super) fn exchange(
+    child: &mut Child,
+    stage: &DetailStage,
+    journal: &DetailJournal,
+    start: &Start<'_>,
+    owner: &mut impl Owner,
+    deadline: Instant,
+    check: &impl Fn() -> Result<()>,
+) -> Result<(Receipt, DetailTree)> {
+    if journal.status.job_id != start.job_id
+        || journal.runtime_generation != start.runtime_generation
+        || journal.status.workspace_id != start.workspace_id
+        || journal.status.tenant_id != start.tenant_id
+        || journal.status.principal_id != start.principal_id
+        || journal.status.publication_id != start.publication_id
+        || journal.status.revision_sha256 != start.revision_sha256
+        || journal.status.private_editor
+        || journal.status.room_indirect.is_some()
+        || journal.status.room_indirect_binding.is_some()
+    {
+        return Err(bad());
+    }
+    stage.check(journal)?;
+    let mut output = child.stdin.take();
+    let input = &mut child.stdout.take().ok_or_else(bad)?;
+    let writer = output.as_mut().ok_or_else(bad)?;
+    detail_nonblocking(writer.as_raw_fd())?;
+    detail_nonblocking(input.as_raw_fd())?;
+    write_start(writer, start, journal.stage, check)?;
+    let base = verify_worker_base(input, writer, start, stage, journal, check)?;
+
+    let read = |input: &mut _| Frame::read(input, start.job_id, start.runtime_generation, check);
+    let plan_frame = read(input)?;
+    let Frame::PregrantPlan {
+        base_manifest_sha256,
+        runtime_manifest_sha256,
+        planner_sha256,
+        source,
+        plan_sha256,
+        ..
+    } = &plan_frame
+    else {
+        return Err(bad());
+    };
+    if base_manifest_sha256 != &base.receipt.manifest_sha256
+        || runtime_manifest_sha256 != start.runtime_manifest_sha256
+        || planner_sha256 != start.planner.sha256
+        || source != &base.source
+    {
+        return Err(bad());
+    }
+    let plan = plan_frame.take_plan(input, check)?;
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PlanPins {
+        base_manifest_sha256: String,
+        inventory_sha256: String,
+        projection_policy_sha256: String,
+    }
+    let pins: PlanPins = serde_json::from_slice(&plan).map_err(|_| bad())?;
+    if pins.base_manifest_sha256 != base.receipt.manifest_sha256
+        || !hash_valid(&pins.inventory_sha256)
+        || !hash_valid(&pins.projection_policy_sha256)
+    {
+        return Err(bad());
+    }
+
+    let Frame::Observe {
+        base_manifest_sha256,
+        origin,
+        cookie,
+        exchange_id,
+        ..
+    } = read(input)?
+    else {
+        return Err(bad());
+    };
+    if base_manifest_sha256 != base.receipt.manifest_sha256 || origin == start.origin {
+        return Err(bad());
+    }
+    owner.offer_and_wait_for_app_return(Observer {
+        base_sha256: &base_manifest_sha256,
+        source: &base.source,
+        origin: &origin,
+        cookie: &cookie,
+        plan_sha256,
+        plan: &plan,
+    })?;
+    check()?;
+    echo_base(
+        writer,
+        "retire-observer",
+        start.job_id,
+        start.runtime_generation,
+        &base_manifest_sha256,
+        &exchange_id,
+        check,
+    )?;
+
+    let Frame::ObserverRetired {
+        base_manifest_sha256,
+        exchange_id,
+        ..
+    } = read(input)?
+    else {
+        return Err(bad());
+    };
+    if base_manifest_sha256 != base.receipt.manifest_sha256 {
+        return Err(bad());
+    }
+    base.recheck(stage, journal, check)?;
+    let settled = owner.observer_returned(&base_manifest_sha256)?;
+    let settled_pins: PlanPins = serde_json::from_str(settled.plan.get()).map_err(|_| bad())?;
+    if &settled.source != &base.source
+        || settled.base_manifest_sha256 != base_manifest_sha256
+        || settled_pins.base_manifest_sha256 != base_manifest_sha256
+        || pins.inventory_sha256 != settled_pins.inventory_sha256
+        || pins.projection_policy_sha256 != settled_pins.projection_policy_sha256
+    {
+        return Err(bad());
+    }
+    write_settled(
+        writer,
+        start.job_id,
+        start.runtime_generation,
+        &exchange_id,
+        &settled,
+        check,
+    )?;
+
+    let Frame::SettledResources {
+        base_manifest_sha256,
+        exchange_id,
+        ..
+    } = read(input)?
+    else {
+        return Err(bad());
+    };
+    if base_manifest_sha256 != base.receipt.manifest_sha256 {
+        return Err(bad());
+    }
+    echo_base(
+        writer,
+        "resource-credit-accepted",
+        start.job_id,
+        start.runtime_generation,
+        &base_manifest_sha256,
+        &exchange_id,
+        check,
+    )?;
+    for (index, row) in settled.captures.iter().enumerate() {
+        check()?;
+        let mut raster = owner.next_verified_raster(index)?;
+        let written = if raster.len() as u64 == row.bytes && digest(&raster) == row.sha256 {
+            write_raster(writer, &raster, check)
+        } else {
+            Err(bad())
+        };
+        raster.fill(0);
+        written?;
+        owner.raster_written(index)?;
+    }
+
+    let Frame::Staged {
+        manifest_sha256,
+        exchange_id,
+        ..
+    } = read(input)?
+    else {
+        return Err(bad());
+    };
+    let (receipt, tree) = verify_final(
+        stage,
+        journal,
+        &base,
+        &manifest_sha256,
+        &pins.inventory_sha256,
+        &pins.projection_policy_sha256,
+        check,
+    )?;
+    owner.persist_verified_staging(&receipt)?;
+    tree.recheck(&stage.directory, check)?;
+    stage.check(journal)?;
+    verify_staging(writer, start.job_id, &manifest_sha256, &exchange_id, check)?;
+
+    let Frame::AwaitingAuthority {
+        manifest_sha256,
+        exchange_id,
+        ..
+    } = read(input)?
+    else {
+        return Err(bad());
+    };
+    if manifest_sha256 != receipt.manifest_sha256 {
+        return Err(bad());
+    }
+    tree.recheck(&stage.directory, check)?;
+    stage.check(journal)?;
+    owner.settle_original_session(&receipt, &base.source, start.reservation_id, deadline)?;
+    check()?;
+    tree.recheck(&stage.directory, check)?;
+    stage.check(journal)?;
+    settle_and_close(
+        &mut output,
+        start,
+        &manifest_sha256,
+        &base.source,
+        &exchange_id,
+        check,
+    )?;
+    verify_ready(
+        input,
+        start.job_id,
+        start.runtime_generation,
+        &receipt.manifest_sha256,
+        check,
+    )?;
+    wait_detail_child(child, check)?;
+    if !owned_child_group_absent(child.id()) {
+        return Err(bad());
+    }
+    tree.recheck(&stage.directory, check)?;
+    stage.check(journal)?;
+    Ok((receipt, tree))
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
