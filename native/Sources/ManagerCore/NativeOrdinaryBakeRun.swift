@@ -363,7 +363,7 @@ public final class NativeOrdinaryBakeRun {
         guard pendingCaptureReturn == nil else { throw Self.held }
         pendingCaptureReturn = expected
         let reply = try await capture(operation)
-        return try joinCaptureReturn(reply, expecting: expected)
+        return try await joinCaptureReturn(reply, expecting: expected)
     }
 
     private func joinCaptureReturn(_ original: NativeOrdinaryBakeWire.CaptureReply,
