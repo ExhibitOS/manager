@@ -1598,6 +1598,9 @@ impl Host {
                     .map_err(|_| err("STATE_INVALID"));
             }
             UiCommand::StaticViewerOpen { selection_token, job_id } => {
+                if self.ordinary_bake.as_ref().is_some_and(|job| job.matches_job(job_id)) {
+                    return self.open_ordinary_bake_viewer(selection_token, job_id);
+                }
                 let root = self.selected(selection_token)?;
                 {
                     let state = self.state.lock().map_err(|_| err("NATIVE_HOST_UNAVAILABLE"))?;
@@ -1615,6 +1618,11 @@ impl Host {
                 return serde_json::to_value(entry).map_err(|_| err("STATE_INVALID"));
             }
             UiCommand::StaticViewerClose { selection_token, viewer_id } => {
+                if self.ordinary_bake.as_ref().is_some_and(|job| {
+                    job.holds_viewer() || !self.static_viewer.as_ref().is_some_and(|viewer| viewer.matches(viewer_id))
+                }) {
+                    return self.close_ordinary_bake_viewer(selection_token, viewer_id);
+                }
                 self.selected(selection_token)?;
                 if self.static_viewer.as_ref().is_some_and(|viewer| viewer.matches(viewer_id)) {
                     self.close_static_viewer()?;

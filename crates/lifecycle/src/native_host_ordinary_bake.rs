@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The ordinary Host owns the selected Bake attempt and its Runtime Session.
+use super::static_viewer::OrdinaryViewer;
 use super::{
     Arc, Host, InstallationController, Mutex, PathBuf, Result, SessionLease, State, Value, err,
     thread,
@@ -33,6 +34,7 @@ pub(super) struct Job {
     admitted: Value,
     phase: Arc<Mutex<Phase>>,
     worker: Option<thread::JoinHandle<()>>,
+    viewer: Option<OrdinaryViewer>,
 }
 
 fn check_owner(
@@ -75,6 +77,14 @@ impl Job {
         {
             return false;
         }
+        if self
+            .viewer
+            .as_mut()
+            .is_some_and(|viewer| viewer.close().is_err())
+        {
+            return false;
+        }
+        self.viewer = None;
         self.phase
             .lock()
             .is_ok_and(|phase| matches!(*phase, Phase::Returned(_)))
@@ -87,11 +97,20 @@ impl Job {
     }
 
     pub(super) fn retired(&self) -> bool {
-        self.worker_returned()
+        self.viewer.is_none()
+            && self.worker_returned()
             && self
                 .phase
                 .lock()
                 .is_ok_and(|phase| matches!(*phase, Phase::Returned(_)))
+    }
+
+    pub(super) fn matches_job(&self, id: &str) -> bool {
+        self.owner.matches_job(id)
+    }
+
+    pub(super) fn holds_viewer(&self) -> bool {
+        self.viewer.is_some()
     }
 
     fn status(
@@ -251,8 +270,98 @@ impl Host {
             admitted: admitted.clone(),
             phase,
             worker: Some(worker),
+            viewer: None,
         });
         Ok(admitted)
+    }
+
+    pub(super) fn open_ordinary_bake_viewer(&mut self, token: &str, job_id: &str) -> Result<Value> {
+        let root = self.selected(token)?;
+        if self.static_viewer.is_some() {
+            return Err(held());
+        }
+        let job = self
+            .ordinary_bake
+            .as_mut()
+            .filter(|job| {
+                job.token == token && job.root == root && job.matches_job(job_id) && job.retired()
+            })
+            .ok_or_else(held)?;
+        let generation = job.owner.generation().to_owned();
+        let current = || check_owner(&self.controller, &self.state, token, &root, &generation);
+        current()?;
+        let (session, payload) = {
+            let mut state = self.state.lock().map_err(|_| held())?;
+            let payload = state.payload.clone().ok_or_else(held)?;
+            let session = state.session.take().ok_or_else(held)?;
+            (session, payload)
+        };
+        let mut lease = SessionLease {
+            shared: self.state.clone(),
+            session: Some(session),
+        };
+        let manifest = payload.context().manifest_sha256;
+        lease
+            .session
+            .as_mut()
+            .ok_or_else(held)?
+            .check_ordinary_viewer_session(&generation, &manifest)?;
+        let phase = job.phase.lock().map_err(|_| held())?;
+        let Phase::Returned(Outcome::Completed(completed)) = &*phase else {
+            return Err(held());
+        };
+        let entry = OrdinaryViewer::open(
+            &mut job.viewer,
+            &payload,
+            &self.controller,
+            token,
+            completed,
+            job_id,
+            &current,
+        )?;
+        lease
+            .session
+            .as_mut()
+            .ok_or_else(held)?
+            .check_ordinary_viewer_session(&generation, &manifest)?;
+        lease.return_bake_session(&root, &generation)?;
+        serde_json::to_value(entry).map_err(|_| held())
+    }
+
+    pub(super) fn close_ordinary_bake_viewer(
+        &mut self,
+        token: &str,
+        viewer_id: &str,
+    ) -> Result<Value> {
+        let root = self.selected(token)?;
+        let job = self
+            .ordinary_bake
+            .as_mut()
+            .filter(|job| job.token == token && job.root == root)
+            .ok_or_else(held)?;
+        let viewer = job
+            .viewer
+            .as_mut()
+            .filter(|viewer| viewer.matches(viewer_id))
+            .ok_or_else(held)?;
+        let generation = job.owner.generation();
+        check_owner(&self.controller, &self.state, token, &root, generation)?;
+        let session = self
+            .state
+            .lock()
+            .map_err(|_| held())?
+            .session
+            .take()
+            .ok_or_else(held)?;
+        let mut lease = SessionLease {
+            shared: self.state.clone(),
+            session: Some(session),
+        };
+        viewer.close()?;
+        check_owner(&self.controller, &self.state, token, &root, generation)?;
+        lease.return_bake_session(&root, generation)?;
+        job.viewer = None;
+        Ok(serde_json::json!({"closed": true}))
     }
 
     pub(super) fn follow_ordinary_bake(&self, token: &str, followup: Followup) -> Result<Value> {

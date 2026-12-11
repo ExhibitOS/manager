@@ -8,10 +8,21 @@ import {pathToFileURL} from 'node:url';
 const input = createInterface({input: process.stdin, crlfDelay: Infinity});
 let stopped = false;
 let server;
+let ordinaryPort;
 const close = () => {
+    if (stopped) return;
     stopped = true;
-    server?.close();
-    server?.closeAllConnections();
+    if (!server) return;
+    if (ordinaryPort === undefined) {
+        server.close();
+    } else {
+        // The parent uses this private stdout receipt only together with EOF
+        // and return of the original owned process group.
+        server.close(error => {
+            if (!error) process.stdout.write(`closed ${ordinaryPort}\n`);
+        });
+    }
+    server.closeAllConnections();
 };
 input.once('close', close);
 
@@ -131,8 +142,10 @@ try {
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
     if (stopped) throw Error('viewer');
-    host = '127.0.0.1:' + server.address().port;
-    process.stdout.write(String(server.address().port) + '\n');
+    const port = server.address().port;
+    host = '127.0.0.1:' + port;
+    process.stdout.write(String(port) + '\n');
+    if (ordinaryShadow) ordinaryPort = port;
 } catch {
     close();
     input.close();

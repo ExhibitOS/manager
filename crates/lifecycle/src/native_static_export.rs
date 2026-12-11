@@ -1637,7 +1637,7 @@ fn check_detail(deadline: Instant, cancel: &AtomicBool) -> Result<()> {
     Ok(())
 }
 // A reused group is conservatively still present. Never signal a reopened group.
-fn owned_child_group_absent(group: u32) -> bool {
+pub(crate) fn owned_child_group_absent(group: u32) -> bool {
     let Ok(group) = libc::pid_t::try_from(group) else {
         return false;
     };

@@ -2490,6 +2490,13 @@ impl Session {
         self.payload.ordinary_bake_resources()
     }
 
+    pub(crate) fn check_ordinary_viewer_session(&mut self, generation: &str, manifest: &str) -> Result<()> {
+        if self.payload.context().manifest_sha256 != manifest {
+            return Err(err("NATIVE_STATIC_VIEWER_RECEIPT_INVALID"));
+        }
+        self.check_ordinary_bake_session(generation)
+    }
+
     /// Call from the exact selected bake job, with a matching saved-document
     /// CAS checked by its owner. No captured raster or Worker has this authority.
     pub(crate) fn ordinary_bake_authority(&mut self, generation: &str, job: &OrdinaryBakeAuthorityJob<'_>,

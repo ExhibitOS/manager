@@ -342,6 +342,10 @@ impl Owner {
         &self.scope.runtime_generation
     }
 
+    pub(crate) fn matches_job(&self, job_id: &str) -> bool {
+        self.scope.job_id.as_deref() == Some(job_id)
+    }
+
     pub(crate) fn publish_return(&self, publish: impl FnOnce() -> Result<()>) -> Result<()> {
         let _commit = self.gate.lock().map_err(|_| bad())?;
         publish()
