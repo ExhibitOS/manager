@@ -405,3 +405,39 @@ impl Owner {
                 .is_none_or(|job| self.scope.job_id.as_ref() == Some(job))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::installations::native_static_export::ordinary_wire::Kind;
+    use serde_json::json;
+
+    #[test]
+    fn ordinary_returning_offer_keeps_original_full_scope_and_deadline() {
+        let scope = Selector {
+            kind: Kind::OrdinaryStaticShadowV1,
+            attempt_id: Uuid::new_v4().to_string(),
+            runtime_generation: Uuid::new_v4().to_string(),
+            job_id: Some(Uuid::new_v4().to_string()),
+        };
+        let owner = |deadline| Owner {
+            scope: scope.clone(),
+            peer: Peer::new(scope.clone(), deadline).unwrap(),
+            gate: Arc::new(Mutex::new(())),
+            settlement_started: Arc::new(AtomicBool::new(false)),
+        };
+        let active = owner(Instant::now() + Duration::from_secs(30));
+        assert_eq!(
+            active.pending_return(&scope).unwrap(),
+            json!({"format":2, "ordinaryBake":scope, "capture":{"kind":"pending"}})
+        );
+        let mut stale = scope.clone();
+        stale.job_id = None;
+        assert!(active.pending_return(&stale).is_err());
+        stale.job_id = Some(Uuid::new_v4().to_string());
+        assert!(active.pending_return(&stale).is_err());
+        assert!(owner(Instant::now()).pending_return(&scope).is_err());
+        active.cancel(&scope, &|| Ok(())).unwrap();
+        assert!(active.pending_return(&scope).is_err());
+    }
+}
