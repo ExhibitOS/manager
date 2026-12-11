@@ -554,6 +554,13 @@ fn export_manifest(status: &Status, raw: &[u8]) -> Result<Manifest> {
         || !hash_valid(&manifest.index_sha256)
         || manifest.files.is_empty()
         || manifest.files.len() >= 20_000
+        // The ordinary receipt does not attest private shadow companions.
+        || manifest.files.iter().any(|file| {
+            file.path
+                .split('/')
+                .next()
+                .is_some_and(|root| root.eq_ignore_ascii_case("local-static-shadow"))
+        })
     {
         return Err(bad());
     }
@@ -2991,6 +2998,32 @@ mod detail_tests {
             cleanup: None,
         };
         (root, stage, journal)
+    }
+
+    #[test]
+    fn legacy_manifest_cannot_claim_private_shadow_members() {
+        let (root, _, journal) = stage_fixture();
+        let status = &journal.status;
+        let manifest = |path| {
+            serde_json::to_vec(&serde_json::json!({
+                "format": "exhibitos-static-publication-v1",
+                "publicationId": status.publication_id,
+                "revisionSha256": status.revision_sha256,
+                "indexSha256": "a".repeat(64),
+                "files": [{ "path": path, "bytes": 1, "sha256": "c".repeat(64) }],
+            }))
+            .unwrap()
+        };
+        assert!(export_manifest(status, &manifest("index.html")).is_ok());
+        assert!(export_manifest(status, &manifest("assets/local-static-shadow.js")).is_ok());
+        for path in [
+            "local-static-shadow",
+            "local-static-shadow/descriptor.json",
+            "LOCAL-STATIC-SHADOW/resource.bin",
+        ] {
+            assert!(export_manifest(status, &manifest(path)).is_err(), "{path}");
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
