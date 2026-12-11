@@ -99,6 +99,69 @@ const STATIC_DETAIL_MODULES: &[&str] = &[
     "platform/apps/web/src/static-json.mjs",
 ];
 
+const ORDINARY_BAKE_MARKER: &str = "platform/scripts/native-ordinary-bake-capability-v1.json";
+const ORDINARY_BAKE_MARKER_SHA256: &str = "d13876d223bec75aa7a95326aa6683178c2ce635575df226df13487d1adc3272";
+const ORDINARY_BAKE_ROLES: &[&str] = &[
+    "platform/scripts/native-ordinary-bake-capability.mjs",
+    "platform/scripts/native-ordinary-bake-export-runner.mjs",
+    "platform/scripts/native-ordinary-bake-pipe.mjs",
+    "platform/scripts/native-ordinary-shadow-capture.mjs",
+    "platform/scripts/native-ordinary-shadow-observer.mjs",
+    "platform/scripts/native-static-export.mjs",
+    "platform/scripts/export-static-publication.mjs",
+    "platform/scripts/local-static-publication-source.mjs",
+    "platform/scripts/native-stock-primary-shadow-plan.mjs",
+    "platform/apps/web/dist-private-static-shadow/renderer.js",
+    "platform/apps/api/dist/native-ordinary-bake-http.js",
+    "platform/apps/api/dist/native-ordinary-bake-proof.js",
+    "platform/apps/api/dist/native-ordinary-bake-transaction.js",
+];
+
+// Optional package inventory only. The existing opener admits the platform,
+// signature and bytes, and the original live owner must still admit a job.
+fn ordinary_bake_inventory_valid(files: &[Item]) -> bool {
+    let Some(marker) = files.iter().find(|item| item.path == ORDINARY_BAKE_MARKER) else {
+        return true;
+    };
+    let regular = |item: &Item| {
+        item.link.is_none() && item.executable == Some(false)
+            && item.bytes.is_some_and(|size| size > 0)
+            && item.sha256.as_deref().is_some_and(hash_valid)
+    };
+    regular(marker) && marker.bytes == Some(47)
+        && marker.sha256.as_deref() == Some(ORDINARY_BAKE_MARKER_SHA256)
+        && ORDINARY_BAKE_ROLES.iter().all(|path| files.iter().any(|item| item.path == *path && regular(item)))
+}
+
+#[cfg(test)]
+#[test]
+fn ordinary_bake_declared_inventory_requires_the_exact_marker_and_complete_closed_roles() {
+    let file = |path: &str| Item {
+        path: path.into(), bytes: Some(1), sha256: Some("a".repeat(64)),
+        executable: Some(false), link: None,
+    };
+    let mut files: Vec<_> = ORDINARY_BAKE_ROLES.iter().map(|path| file(path)).collect();
+    assert!(ordinary_bake_inventory_valid(&files));
+    files.push(file(ORDINARY_BAKE_MARKER));
+    assert!(!ordinary_bake_inventory_valid(&files));
+    let marker = files.last_mut().unwrap();
+    marker.bytes = Some(47);
+    marker.sha256 = Some(ORDINARY_BAKE_MARKER_SHA256.into());
+    assert!(ordinary_bake_inventory_valid(&files));
+    for index in 0..ORDINARY_BAKE_ROLES.len() {
+        let role = files.remove(index);
+        assert!(!ordinary_bake_inventory_valid(&files));
+        files.insert(index, role);
+        files[index].executable = Some(true);
+        assert!(!ordinary_bake_inventory_valid(&files));
+        files[index].executable = Some(false);
+        files[index].link = Some("other".into());
+        assert!(!ordinary_bake_inventory_valid(&files));
+        files[index].link = None;
+    }
+    assert!(ordinary_bake_inventory_valid(&files));
+}
+
 fn static_detail_inventory_matches(files: &[Item]) -> bool {
     let regular = |path| {
         files.iter().find(|item| {
@@ -7547,6 +7610,9 @@ impl Payload {
             {
                 return Err(invalid());
             }
+        }
+        if !ordinary_bake_inventory_valid(&manifest.files) {
+            return Err(err("NATIVE_ORDINARY_BAKE_UNAVAILABLE"));
         }
         verify_manifest_files::<2>(&root, &manifest.files)?;
         let mut actual = BTreeSet::new();
