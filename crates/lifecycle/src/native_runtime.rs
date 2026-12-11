@@ -42,8 +42,10 @@ pub fn selected_oex_format_v7_validation(resources: &Path, input_fd: i32, cancel
 #[path = "native_runtime_oex_materializer_protocol.rs"] mod oex_materializer_protocol;
 #[path = "native_runtime_oex_materializer.rs"] mod oex_materializer;
 #[path = "native_runtime_owner_channel.rs"] mod owner_channel;
-#[cfg(all(test, target_os = "macos"))]
 #[path = "native_runtime_ordinary_bake_proof.rs"] mod ordinary_bake_proof;
+#[path = "native_runtime_ordinary_bake_http.rs"] mod ordinary_bake_http;
+pub(crate) use ordinary_bake_http::AuthorityReply as OrdinaryBakeAuthorityReply;
+pub(crate) use ordinary_bake_proof::{Job as OrdinaryBakeAuthorityJob, Settlement as OrdinaryBakeAuthoritySettlement};
 #[cfg(all(feature = "workspace-v5-owner-validation", debug_assertions, target_os = "macos"))]
 #[path = "native_runtime_thumbnail_preview_trace.rs"] pub(crate) mod thumbnail_preview_trace;
 #[cfg(all(feature = "workspace-v5-owner-validation", debug_assertions))]
@@ -2451,6 +2453,51 @@ impl Session {
             session_token: &authority.session_token,
             csrf_token: &authority.csrf_token,
         })
+    }
+
+    fn check_ordinary_bake_session(&mut self, generation: &str) -> Result<()> {
+        let unavailable = || err("NATIVE_ORDINARY_BAKE_UNAVAILABLE");
+        if self.job_id.as_deref() != Some(generation) || self.state != "ready" || !self.readiness.ready
+            || self.oex_upload_selection_started || self.selected_furnishing_import() || self.auxiliary.is_some()
+        {
+            return Err(unavailable());
+        }
+        let binding = self.active_furnishing_binding().ok_or_else(unavailable)?;
+        let owner = self.local_authority.as_ref().ok_or_else(unavailable)?;
+        let identity = self.service.personal_identity()?;
+        if !matches!(binding.admission_kind, Admission::FreshEmpty | Admission::CleanReopen)
+            || binding.restore.is_some() || !binding.interrupted_claim_generations.is_empty()
+            || binding.payload_manifest_sha256 != self.payload.context().manifest_sha256
+            || binding.source_commit != self.payload.context().source_commit
+            || binding.producer_sha256 != self.payload.producer_sha256()
+            || (&binding.owner.workspace_id, &binding.owner.tenant_id, &binding.owner.principal_id)
+                != (&owner.workspace_id, &owner.tenant_id, &owner.principal_id)
+            || (&owner.workspace_id, &owner.tenant_id, &owner.principal_id) != (&identity.0, &identity.1, &identity.2)
+            || owner.owner_uid != binding.owner.owner_uid || owner.owner_uid != unsafe { libc::geteuid() }
+        {
+            return Err(unavailable());
+        }
+        self.check_workspace_furnishing_channel()?;
+        self.payload.check_ordinary_bake_runtime()?;
+        self.check_workspace_furnishing_channel()
+    }
+
+    /// Call from the exact selected bake job, with a matching saved-document
+    /// CAS checked by its owner. No captured raster or Worker has this authority.
+    pub(crate) fn ordinary_bake_authority(&mut self, generation: &str, job: &OrdinaryBakeAuthorityJob<'_>,
+        settlement: Option<OrdinaryBakeAuthoritySettlement<'_>>, cancelled: &AtomicBool) -> Result<OrdinaryBakeAuthorityReply> {
+        self.check_ordinary_bake_session(generation)?;
+        if cancelled.load(Ordering::Acquire) { return Err(err("NATIVE_ORDINARY_BAKE_UNAVAILABLE")); }
+        let owner = self.local_authority.as_ref().ok_or_else(|| err("NATIVE_ORDINARY_BAKE_UNAVAILABLE"))?;
+        let runtime = self.payload.context();
+        let scope = ordinary_bake_proof::Scope { workspace: &owner.workspace_id, tenant: &owner.tenant_id,
+            principal: &owner.principal_id, generation, runtime_manifest: &runtime.manifest_sha256 };
+        let proof = self.owner_channel.as_mut().ok_or_else(|| err("NATIVE_ORDINARY_BAKE_UNAVAILABLE"))?
+            .ordinary_bake_proof(&scope, job, settlement)?;
+        let reply = ordinary_bake_http::request(self.ports.web, owner, &scope, job, settlement, &proof, cancelled);
+        self.check_ordinary_bake_session(generation)?;
+        if cancelled.load(Ordering::Acquire) { return Err(err("NATIVE_ORDINARY_BAKE_UNAVAILABLE")); }
+        reply
     }
     pub(crate) fn confirm_saved_head_publication(&mut self, head: &crate::installations::native_static_export::SavedHead,
                                                 publication: &str) -> Result<()> {

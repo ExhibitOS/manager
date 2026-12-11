@@ -486,6 +486,17 @@ impl Connection {
         }
         self.check_authenticated_idle()
     }
+
+    pub(super) fn ordinary_bake_proof(&mut self, scope: &super::ordinary_bake_proof::Scope<'_>,
+        job: &super::ordinary_bake_proof::Job<'_>, settlement: Option<super::ordinary_bake_proof::Settlement<'_>>) -> Result<String> {
+        if !matches!(self.furnishing_bound, Some(super::FurnishingStart::Initialize | super::FurnishingStart::Reopen))
+            || self.ordinary.is_none()
+        {
+            return Err(err("NATIVE_ORDINARY_BAKE_UNAVAILABLE"));
+        }
+        self.check_furnishing_idle()?;
+        super::ordinary_bake_proof::proof(&self.key, scope, job, settlement)
+    }
     /// Accept exactly one canonical readiness frame tied to the supplied live
     /// personal identity. Any mismatch or transport error closes permanently.
     pub(super) fn receive_ready(&mut self,cancellation:&AtomicBool,check:&mut dyn FnMut()->Result<()>,

@@ -8945,6 +8945,15 @@ impl Payload {
     pub(crate) fn producer_sha256(&self) -> &str {
         &self.manifest.producer_sha256
     }
+    pub(crate) fn check_ordinary_bake_runtime(&self) -> Result<()> {
+        if self.manifest.mode != "release" || !self.manifest.official_signed || !self.manifest.redistribution_qualified
+            || !self.manifest.files.iter().any(|item| item.path == ORDINARY_BAKE_MARKER)
+            || !ordinary_bake_inventory_valid(&self.manifest.files)
+        {
+            return Err(err("NATIVE_ORDINARY_BAKE_UNAVAILABLE"));
+        }
+        self.recheck()
+    }
     #[cfg(all(feature = "workspace-v5-owner-validation", debug_assertions))]
     pub(crate) fn static_refresh_inventory(bytes: &[u8], expected: (&str, &str, &str))
         -> Result<Vec<StaticRefreshRuntimeFile>> {

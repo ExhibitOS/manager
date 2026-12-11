@@ -1,53 +1,71 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Cross-language request proof, exercised without a running Session.
+//! Cross-language request proof using the original owner connection's key.
 use super::{Result, Uuid, err, hash_valid, owner_binding_encoding::hmac_sha256};
 use serde_json::Value;
 
 const DOMAIN: &[u8] = b"ExhibitOS/native-ordinary-bake/request/v1\0";
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 
-struct Scope<'a> {
-    workspace: &'a str,
-    tenant: &'a str,
-    principal: &'a str,
-    generation: &'a str,
-    runtime_manifest: &'a str,
+pub(super) struct Scope<'a> {
+    pub(super) workspace: &'a str,
+    pub(super) tenant: &'a str,
+    pub(super) principal: &'a str,
+    pub(super) generation: &'a str,
+    pub(super) runtime_manifest: &'a str,
 }
 
 #[derive(Clone, Copy)]
-struct Job<'a> {
-    exhibition: &'a str,
-    job: &'a str,
-    request: &'a str,
-    publication: &'a str,
-    revision: &'a str,
-    if_match: &'a str,
-    saved_draft: &'a str,
-    saved_revision: u64,
-    saved_edit_version: u64,
-    expires_at_ms: u64,
+pub(crate) struct Job<'a> {
+    pub(crate) exhibition: &'a str,
+    pub(crate) job: &'a str,
+    pub(crate) request: &'a str,
+    pub(crate) publication: &'a str,
+    pub(crate) revision: &'a str,
+    pub(crate) if_match: &'a str,
+    pub(crate) saved_draft: &'a str,
+    pub(crate) saved_revision: u64,
+    pub(crate) saved_edit_version: u64,
+    pub(crate) expires_at_ms: u64,
 }
 
 #[derive(Clone, Copy)]
-struct Settlement<'a> {
-    reservation: &'a str,
-    index: &'a str,
-    body: &'a str,
-    manifest: &'a str,
+pub(crate) struct Settlement<'a> {
+    pub(crate) reservation: &'a str,
+    pub(crate) index: &'a str,
+    pub(crate) body: &'a str,
+    pub(crate) manifest: &'a str,
     outcome: Outcome,
 }
 
 #[derive(Clone, Copy)]
 enum Outcome {
     Complete,
+    #[cfg(test)]
     Absent,
+}
+
+impl<'a> Settlement<'a> {
+    pub(crate) fn complete(
+        reservation: &'a str,
+        index: &'a str,
+        body: &'a str,
+        manifest: &'a str,
+    ) -> Self {
+        Self {
+            reservation,
+            index,
+            body,
+            manifest,
+            outcome: Outcome::Complete,
+        }
+    }
 }
 
 fn is_id(value: &str) -> bool {
     Uuid::parse_str(value).is_ok_and(|id| id.to_string() == value)
 }
 
-fn proof(
+pub(super) fn proof(
     key: &[u8; 32],
     scope: &Scope<'_>,
     job: &Job<'_>,
@@ -132,6 +150,7 @@ fn proof(
                 final_stage.manifest,
                 match final_stage.outcome {
                     Outcome::Complete => "complete",
+                    #[cfg(test)]
                     Outcome::Absent => "absent",
                 },
             ]
