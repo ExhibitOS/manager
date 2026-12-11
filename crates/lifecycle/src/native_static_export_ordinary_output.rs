@@ -2,13 +2,14 @@
 //! Promotion and the private local Viewer handoff for a returned Bake.
 use super::{
     DetailJournal, DetailStage, DetailStamp, DetailTree, DirectoryIdentity, DirectoryPin, File,
-    InstallationController, Mutex, OsStr, Receipt, Result, bad, check_private_detail_directory,
+    InstallationController, OsStr, Receipt, Result, bad, check_private_detail_directory,
     detail_stat_at, err, fs, installation_backup,
     ordinary_job::Peer,
     ordinary_wire::{Selector, Source},
     profile_lock, promoted_identity, write_private_new,
 };
 use serde::Serialize;
+use std::sync::MutexGuard;
 
 pub(super) struct Promotion {
     record: Terminal,
@@ -75,11 +76,10 @@ impl Promotion {
         stage: &DetailStage,
         controller: &InstallationController,
         token: &str,
-        gate: &Mutex<()>,
+        _commit: &MutexGuard<'_, ()>,
         persist_returned: impl FnOnce(&DetailJournal) -> Result<()>,
         current: &impl Fn() -> Result<()>,
     ) -> Result<Completed> {
-        let _commit = gate.lock().map_err(|_| bad())?;
         current()?;
         self.journal.child_returned = true;
         stage.check(&self.journal)?;

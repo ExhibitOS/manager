@@ -2,8 +2,8 @@
 //! Durable ownership of the original ordinary Worker and its private stage.
 use super::{
     Arc, Command, CommandExt, DetailJournal, DetailMode, DetailStage, DetailStamp,
-    DirectoryIdentity, DirectoryPin, InstallationController, Mutex, OsStr, OwnedChild, Receipt,
-    Result, Status, Stdio, bad, digest, fs, hash_valid, installation_backup, open_detail_at,
+    DirectoryIdentity, DirectoryPin, InstallationController, OsStr, OwnedChild, Receipt, Result,
+    Status, Stdio, bad, digest, fs, hash_valid, installation_backup, open_detail_at,
     ordinary_output::{Completed, Promotion},
     ordinary_wire::Selector,
     profile_lock, spawn_detail_child, unlink_exact_detail, verify_and_sync_detail_file, write_json,
@@ -11,6 +11,7 @@ use super::{
 };
 use crate::native_payload::OrdinaryBakeResources;
 use serde::{Deserialize, Serialize};
+use std::sync::MutexGuard;
 
 const RECORD_LIMIT: usize = 65_536;
 
@@ -317,7 +318,7 @@ impl Active {
         mut self,
         promotion: Promotion,
         stage: &DetailStage,
-        gate: &Mutex<()>,
+        commit: &MutexGuard<'_, ()>,
         current: &impl Fn() -> Result<()>,
     ) -> Result<Completed> {
         let controller = self.controller.clone();
@@ -326,7 +327,7 @@ impl Active {
             stage,
             &controller,
             &token,
-            gate,
+            commit,
             |returned| {
                 let mut witness = self.verified_journal()?;
                 witness.child_returned = true;
@@ -364,7 +365,6 @@ impl Active {
             }
             Ok(())
         })?;
-        current()?;
         Ok(completed)
     }
 }
