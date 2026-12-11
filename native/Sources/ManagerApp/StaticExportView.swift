@@ -224,7 +224,8 @@ final class StaticExportModel: ObservableObject {
         observed.jobId == active.jobId && observed.workspaceId == active.workspaceId
             && observed.tenantId == active.tenantId && observed.principalId == active.principalId
             && observed.publicationId == active.publicationId && observed.revisionSha256 == active.revisionSha256
-            && observed.output == active.output && (observed.running || ["completed", "failed", "cancelled"].contains(observed.state))
+            && observed.output == active.output
+            && (observed.running || ["completed", "failed", "cancelled", "interrupted"].contains(observed.state))
     }
 }
 
