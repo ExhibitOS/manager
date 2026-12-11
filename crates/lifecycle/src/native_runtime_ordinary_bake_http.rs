@@ -171,24 +171,55 @@ fn body_length(header: &[u8]) -> Result<usize> {
     length.filter(|_| json && no_store).ok_or_else(unavailable)
 }
 
-fn time_left(deadline: Instant, cancelled: &AtomicBool) -> Result<Duration> {
-    let left = deadline.saturating_duration_since(Instant::now());
-    if left.is_zero() || cancelled.load(Ordering::Acquire) {
-        return Err(unavailable());
+pub(super) struct PhaseDeadline {
+    deadline: Instant,
+    expires_at_ms: u64,
+}
+
+fn wall_ms() -> Result<u128> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| unavailable())?
+        .as_millis())
+}
+
+impl PhaseDeadline {
+    pub(super) fn new(turn: Instant, expires_at_ms: u64) -> Result<Self> {
+        let began = Instant::now();
+        let remaining = u128::from(expires_at_ms)
+            .checked_sub(wall_ms()?)
+            .filter(|value| (1..=900_000).contains(value))
+            .ok_or_else(unavailable)?;
+        Ok(Self {
+            deadline: turn
+                .min(began + PHASE_LIMIT)
+                .min(began + Duration::from_millis(remaining as u64)),
+            expires_at_ms,
+        })
     }
-    Ok(left)
+
+    pub(super) fn time_left(&self, cancelled: &AtomicBool) -> Result<Duration> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero()
+            || cancelled.load(Ordering::Acquire)
+            || wall_ms()? >= u128::from(self.expires_at_ms)
+        {
+            return Err(unavailable());
+        }
+        Ok(left)
+    }
 }
 
 fn read_reply(
     stream: &mut TcpStream,
-    deadline: Instant,
+    deadline: &PhaseDeadline,
     cancelled: &AtomicBool,
 ) -> Result<Vec<u8>> {
     let mut raw = Vec::new();
     let mut header_end = None;
     let mut expected = None;
     loop {
-        let left = time_left(deadline, cancelled)?;
+        let left = deadline.time_left(cancelled)?;
         stream
             .set_read_timeout(Some(left.min(POLL_LIMIT)))
             .map_err(|_| unavailable())?;
@@ -222,7 +253,7 @@ fn read_reply(
             return Err(unavailable());
         }
     }
-    time_left(deadline, cancelled)?;
+    deadline.time_left(cancelled)?;
     if expected != Some(raw.len()) {
         return Err(unavailable());
     }
@@ -236,6 +267,7 @@ pub(super) fn request(
     job: &Job<'_>,
     settled: Option<Settlement<'_>>,
     proof: &str,
+    deadline: &PhaseDeadline,
     cancelled: &AtomicBool,
 ) -> Result<AuthorityReply> {
     let valid_token = |value: &str| {
@@ -244,15 +276,10 @@ pub(super) fn request(
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
     };
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| unavailable())?
-        .as_millis();
     if port < 1024
         || !valid_token(&owner.session_token)
         || !valid_token(&owner.csrf_token)
-        || u128::from(job.expires_at_ms) <= now
-        || u128::from(job.expires_at_ms) > now + 900_000
+        || job.expires_at_ms != deadline.expires_at_ms
     {
         return Err(unavailable());
     }
@@ -276,17 +303,16 @@ pub(super) fn request(
     let mut message = format!("POST /api/v1/tenants/{}/studio/exhibitions/{}/native-ordinary-bake HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nCookie: exhibitos_local_session={}\r\nX-CSRF-Token: {}\r\nIf-Match: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         scope.tenant, job.exhibition, owner.session_token, owner.csrf_token, job.if_match, body.len()).into_bytes();
     message.append(&mut body);
-    let deadline = Instant::now() + PHASE_LIMIT;
     let result = (|| {
         let mut stream = TcpStream::connect_timeout(
             &SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
-            time_left(deadline, cancelled)?.min(Duration::from_secs(1)),
+            deadline.time_left(cancelled)?.min(Duration::from_secs(1)),
         )
         .map_err(|_| unavailable())?;
         let mut remaining = message.as_slice();
         while !remaining.is_empty() {
             stream
-                .set_write_timeout(Some(time_left(deadline, cancelled)?.min(POLL_LIMIT)))
+                .set_write_timeout(Some(deadline.time_left(cancelled)?.min(POLL_LIMIT)))
                 .map_err(|_| unavailable())?;
             let count = match stream.write(remaining) {
                 Ok(count) => count,
@@ -305,12 +331,14 @@ pub(super) fn request(
             }
             remaining = &remaining[count..];
         }
-        parse_reply(
+        let reply = parse_reply(
             &read_reply(&mut stream, deadline, cancelled)?,
             scope,
             job,
             settled,
-        )
+        )?;
+        deadline.time_left(cancelled)?;
+        Ok(reply)
     })();
     for byte in &mut message {
         unsafe { std::ptr::write_volatile(byte, 0) };
@@ -337,5 +365,18 @@ mod tests {
         ] {
             assert!(body_length(invalid.as_bytes()).is_err());
         }
+    }
+
+    #[test]
+    fn ordinary_bake_deadline_never_extends_the_current_turn() {
+        let cancelled = AtomicBool::new(false);
+        let now = wall_ms().unwrap() as u64;
+        let turn = Instant::now() + Duration::from_secs(3);
+        let phase = PhaseDeadline::new(turn, now + 60_000).unwrap();
+        assert_eq!(phase.deadline, turn);
+        assert!(phase.time_left(&cancelled).unwrap() <= Duration::from_secs(3));
+        assert!(PhaseDeadline::new(turn, now).is_err());
+        cancelled.store(true, Ordering::Release);
+        assert!(phase.time_left(&cancelled).is_err());
     }
 }

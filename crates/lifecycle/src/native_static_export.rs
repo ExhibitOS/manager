@@ -6,6 +6,8 @@ use super::*;
 mod diagnostics;
 #[path = "native_static_export_ordinary_wire.rs"]
 pub mod ordinary_wire;
+#[path = "native_static_export_ordinary_capture.rs"]
+mod ordinary_capture;
 #[path = "native_static_export_room_indirect.rs"]
 mod room_indirect;
 pub use room_indirect::{IndirectBake, RoomIndirect};
@@ -189,6 +191,33 @@ impl Input {
 }
 impl SavedHead {
     pub(crate) fn isolated(&self) -> bool { self.protected_document.is_some() }
+
+    fn ordinary_bake_authority_job<'a>(&'a self, document: &super::native_document::DocumentState,
+        publication: &'a str, job: &'a str, expires_at_ms: u64) -> Result<crate::native_runtime::OrdinaryBakeAuthorityJob<'a>> {
+        let changed = || err("NATIVE_DOCUMENT_STATE_CHANGED");
+        if self.isolated() || document.pending.is_some() || document.revision != self.revision
+            || document.etag.as_deref() != Some(self.etag.as_str()) || document.saved_edit_version != Some(self.edit_version)
+            || !document.draft.as_ref().is_some_and(|draft| {
+                super::native_document::draft_id(draft) == Some(self.exhibition_id.as_str())
+                    && draft["editVersion"].as_u64() == Some(self.edit_version)
+            })
+        {
+            return Err(changed());
+        }
+        // The local DocumentState revision is its own CAS witness. Only the
+        // authoritative quoted Studio ETag encodes the Server row revision.
+        let (revision, etag_sha256) = self.etag.strip_prefix("\"studio-r")
+            .and_then(|etag| etag.strip_suffix('"')).and_then(|etag| etag.split_once('-')).ok_or_else(changed)?;
+        let saved_revision = revision.parse::<u64>().ok()
+            .filter(|value| (1..=i32::MAX as u64).contains(value) && value.to_string() == revision)
+            .filter(|_| hash_valid(etag_sha256)).ok_or_else(changed)?;
+        Ok(crate::native_runtime::OrdinaryBakeAuthorityJob {
+            exhibition: &self.exhibition_id, job, request: &self.request_id, publication,
+            revision: &self.revision_sha256, if_match: &self.etag, saved_draft: &self.exhibition_id,
+            saved_revision, saved_edit_version: self.edit_version, expires_at_ms,
+        })
+    }
+
     pub(crate) fn isolated_runtime_allowed(&self, manifest: &str) -> bool {
         !self.isolated() || isolated_saved_head_runtime_allowed(manifest)
     }

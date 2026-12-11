@@ -2485,18 +2485,21 @@ impl Session {
     /// Call from the exact selected bake job, with a matching saved-document
     /// CAS checked by its owner. No captured raster or Worker has this authority.
     pub(crate) fn ordinary_bake_authority(&mut self, generation: &str, job: &OrdinaryBakeAuthorityJob<'_>,
-        settlement: Option<OrdinaryBakeAuthoritySettlement<'_>>, cancelled: &AtomicBool) -> Result<OrdinaryBakeAuthorityReply> {
+        settlement: Option<OrdinaryBakeAuthoritySettlement<'_>>, turn: Instant, cancelled: &AtomicBool) -> Result<OrdinaryBakeAuthorityReply> {
+        let phase = ordinary_bake_http::PhaseDeadline::new(turn, job.expires_at_ms)?;
+        phase.time_left(cancelled)?;
         self.check_ordinary_bake_session(generation)?;
-        if cancelled.load(Ordering::Acquire) { return Err(err("NATIVE_ORDINARY_BAKE_UNAVAILABLE")); }
+        phase.time_left(cancelled)?;
         let owner = self.local_authority.as_ref().ok_or_else(|| err("NATIVE_ORDINARY_BAKE_UNAVAILABLE"))?;
         let runtime = self.payload.context();
         let scope = ordinary_bake_proof::Scope { workspace: &owner.workspace_id, tenant: &owner.tenant_id,
             principal: &owner.principal_id, generation, runtime_manifest: &runtime.manifest_sha256 };
         let proof = self.owner_channel.as_mut().ok_or_else(|| err("NATIVE_ORDINARY_BAKE_UNAVAILABLE"))?
             .ordinary_bake_proof(&scope, job, settlement)?;
-        let reply = ordinary_bake_http::request(self.ports.web, owner, &scope, job, settlement, &proof, cancelled);
+        let reply = ordinary_bake_http::request(self.ports.web, owner, &scope, job, settlement, &proof, &phase, cancelled);
+        phase.time_left(cancelled)?;
         self.check_ordinary_bake_session(generation)?;
-        if cancelled.load(Ordering::Acquire) { return Err(err("NATIVE_ORDINARY_BAKE_UNAVAILABLE")); }
+        phase.time_left(cancelled)?;
         reply
     }
     pub(crate) fn confirm_saved_head_publication(&mut self, head: &crate::installations::native_static_export::SavedHead,

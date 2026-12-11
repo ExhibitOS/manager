@@ -94,13 +94,13 @@ fn canonical_id(id: &str) -> bool {
     Uuid::parse_str(id).is_ok_and(|value| !value.is_nil() && value.to_string() == id)
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
 pub enum Kind {
     #[serde(rename = "ordinary-static-shadow-v1")]
     OrdinaryStaticShadowV1,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Start {
     pub kind: Kind,
@@ -114,7 +114,7 @@ impl Start {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Selector {
     pub kind: Kind,
