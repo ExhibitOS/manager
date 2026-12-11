@@ -8,6 +8,8 @@ mod diagnostics;
 pub mod ordinary_wire;
 #[path = "native_static_export_ordinary_capture.rs"]
 mod ordinary_capture;
+#[path = "native_static_export_ordinary_stage.rs"]
+mod ordinary_stage;
 #[path = "native_static_export_room_indirect.rs"]
 mod room_indirect;
 pub use room_indirect::{IndirectBake, RoomIndirect};
@@ -334,7 +336,7 @@ struct Manifest {
     index_sha256: String,
     files: Vec<ManifestFile>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct ManifestFile {
     path: String,
@@ -1345,6 +1347,16 @@ fn verify_detail_stage(
     expected_manifest: &str,
     check: &impl Fn() -> Result<()>,
 ) -> Result<(Receipt, DetailTree)> {
+    verify_detail_stage_with(stage, journal, expected_manifest, check, |raw| export_manifest(&journal.status, raw))
+}
+
+fn verify_detail_stage_with(
+    stage: &DetailStage,
+    journal: &DetailJournal,
+    expected_manifest: &str,
+    check: &impl Fn() -> Result<()>,
+    parse_manifest: impl FnOnce(&[u8]) -> Result<Manifest>,
+) -> Result<(Receipt, DetailTree)> {
     check()?;
     stage.check(journal)?;
     let root = DetailStamp::held(&stage.directory)?;
@@ -1364,7 +1376,7 @@ fn verify_detail_stage(
         return Err(bad());
     }
     stamp.check_named(&stage.directory, manifest_name)?;
-    let manifest = export_manifest(&journal.status, &raw)?;
+    let manifest = parse_manifest(&raw)?;
     let mut verifier = DetailVerifier {
         root,
         manifest: stamp,
