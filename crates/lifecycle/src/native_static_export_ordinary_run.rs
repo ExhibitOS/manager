@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Drives one Bake on the Runtime Session lent by its original Host.
 use super::{
-    Arc, Input, InstallationController, Instant, Mutex, OwnedChild, Payload, Result, SavedHead,
-    Session, Status, Uuid, bad, err,
-    ordinary_active::{Active, Launch},
+    Arc, Input, InstallationController, Instant, Mutex, OwnedChild, Result, SavedHead, Session,
+    Status, Uuid, bad, err,
+    ordinary_active::{Active, Cancelled, Launch},
     ordinary_job::{Peer, WorkerOwner},
     ordinary_output::Completed,
     ordinary_wire::{Capture, Selector, Source},
@@ -42,12 +42,16 @@ pub(crate) struct Owner {
     gate: Arc<Mutex<()>>,
 }
 
+pub(crate) enum Outcome {
+    Completed(Completed),
+    Cancelled(Cancelled),
+}
+
 impl Work {
     pub(crate) fn admit(
         controller: Arc<InstallationController>,
         token: String,
         input: Input,
-        payload: &Payload,
         session: &mut Session,
     ) -> Result<(Self, Owner)> {
         if !input.checked_ordinary_start() || !uuid(&input.publication_id) {
@@ -56,9 +60,8 @@ impl Work {
         let parent = input.output_parent_identity.ok_or_else(bad)?;
         let attempt = input.ordinary_bake.ok_or_else(bad)?;
         let head = input.saved_head.ok_or_else(bad)?;
-        session.check_ordinary_bake_session(&attempt.runtime_generation)?;
+        let resources = session.ordinary_bake_resources(&attempt.runtime_generation)?;
         let runtime = session.status()?;
-        let resources = payload.ordinary_bake_resources()?;
         let document = controller.native_document(&token)?;
         let job_id = Uuid::new_v4().to_string();
         let deadline = Instant::now() + WORKER_WINDOW;
@@ -153,41 +156,51 @@ impl Work {
         mut self,
         session: &mut Session,
         current: &impl Fn() -> Result<()>,
-        retain: impl FnOnce(Completed) -> Result<()>,
+        retain: impl FnOnce(Outcome) -> Result<()>,
     ) -> Result<()> {
         let mut active = self.active.take().ok_or_else(bad)?;
         let check = || {
             current()?;
             self.peer.check()
         };
-        check()?;
-        self.rejoin_saved()?;
-        session.check_ordinary_bake_session(&self.scope.runtime_generation)?;
         let job = self.head.ordinary_bake_authority_job(
             &self.document,
             &self.status.publication_id,
             &self.status.job_id,
             self.expires_at_ms,
         )?;
-        let stage = active.create_stage(&check)?;
-        let OrdinaryBakeAuthorityReply::Prepared { reservation } = session
-            .ordinary_bake_authority(
-                &self.scope.runtime_generation,
-                &job,
-                None,
-                self.deadline,
-                self.peer.cancelled(),
-            )?
-        else {
-            return Err(bad());
+        let prepared = (|| {
+            check()?;
+            self.rejoin_saved()?;
+            session.check_ordinary_bake_session(&self.scope.runtime_generation)?;
+            let stage = active.create_stage(&check)?;
+            let OrdinaryBakeAuthorityReply::Prepared { reservation } = session
+                .ordinary_bake_authority(
+                    &self.scope.runtime_generation,
+                    &job,
+                    None,
+                    self.deadline,
+                    self.peer.cancelled(),
+                )?
+            else {
+                return Err(bad());
+            };
+            self.rejoin_saved()?;
+            Ok((stage, reservation))
+        })();
+        let (stage, reservation) = match prepared {
+            Ok(value) => value,
+            Err(error) => return self.cancel_if_requested(active, None, error, current, retain),
         };
-        self.rejoin_saved()?;
         let (mut child, journal) =
-            match active.launch_worker(&stage, &self.resources, self.port, &check)? {
-                Launch::Started(child, journal) => (child, journal),
-                Launch::Unrecorded(mut child, error) => {
+            match active.launch_worker(&stage, &self.resources, self.port, &check) {
+                Ok(Launch::Started(child, journal)) => (child, journal),
+                Ok(Launch::Unrecorded(mut child, error)) => {
                     hold_until_worker_returned(&mut child);
                     return Err(error);
+                }
+                Err(error) => {
+                    return self.cancel_if_requested(active, None, error, current, retain);
                 }
             };
         let origin = format!("http://127.0.0.1:{}", self.port);
@@ -251,17 +264,49 @@ impl Work {
             Ok(returned) => returned,
             Err(error) => {
                 hold_until_worker_returned(&mut child);
-                // Unconfirmed phases keep their exact journal. Process exit
-                // alone is no cancellation or output result.
-                return Err(error);
+                return self.cancel_if_requested(
+                    active,
+                    Some(child.0.id()),
+                    error,
+                    current,
+                    retain,
+                );
             }
         };
         let commit = self.gate.lock().map_err(|_| bad())?;
-        check()?;
+        if let Err(error) = check() {
+            drop(commit);
+            return self.cancel_if_requested(active, Some(child.0.id()), error, current, retain);
+        }
         self.rejoin_saved()?;
         let promotion = returned.into_promotion(&active.verified_journal()?, &self.scope)?;
         let completed = active.complete(promotion, &stage, &commit, &check)?;
-        retain(completed)
+        retain(Outcome::Completed(completed))
+    }
+
+    fn cancel_if_requested(
+        &self,
+        active: Active,
+        original_group: Option<u32>,
+        error: crate::LifecycleError,
+        current: &impl Fn() -> Result<()>,
+        retain: impl FnOnce(Outcome) -> Result<()>,
+    ) -> Result<()> {
+        // A vanished worker or an unconfirmed turn is never itself a cancel.
+        if !self
+            .peer
+            .cancelled()
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(error);
+        }
+        let commit = self.gate.lock().map_err(|_| bad())?;
+        current()?;
+        self.rejoin_saved()?;
+        let cancelled = self.peer.with_cancellation(|cancellation| {
+            active.cancel(cancellation, original_group, &commit, current)
+        })?;
+        retain(Outcome::Cancelled(cancelled))
     }
 }
 
@@ -280,6 +325,10 @@ fn hold_until_worker_returned(child: &mut OwnedChild) {
 }
 
 impl Owner {
+    pub(crate) fn generation(&self) -> &str {
+        &self.scope.runtime_generation
+    }
+
     pub(crate) fn capture(
         &self,
         selector: &Selector,

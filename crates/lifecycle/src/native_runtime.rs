@@ -2482,6 +2482,14 @@ impl Session {
         self.check_workspace_furnishing_channel()
     }
 
+    pub(crate) fn ordinary_bake_resources(
+        &mut self,
+        generation: &str,
+    ) -> Result<crate::native_payload::OrdinaryBakeResources> {
+        self.check_ordinary_bake_session(generation)?;
+        self.payload.ordinary_bake_resources()
+    }
+
     /// Call from the exact selected bake job, with a matching saved-document
     /// CAS checked by its owner. No captured raster or Worker has this authority.
     pub(crate) fn ordinary_bake_authority(&mut self, generation: &str, job: &OrdinaryBakeAuthorityJob<'_>,

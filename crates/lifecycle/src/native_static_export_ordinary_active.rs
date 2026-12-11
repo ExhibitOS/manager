@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Durable ownership of the original ordinary Worker and its private stage.
 use super::{
-    Arc, Command, CommandExt, DetailJournal, DetailMode, DetailStage, DetailStamp,
+    Arc, Command, CommandExt, DetailCleanup, DetailJournal, DetailMode, DetailStage, DetailStamp,
     DirectoryIdentity, DirectoryPin, InstallationController, OsStr, OwnedChild, Receipt, Result,
-    Status, Stdio, bad, digest, fs, hash_valid, installation_backup, open_detail_at,
+    Status, Stdio, bad, detail_directory_names, detail_stat_at, digest, fs, hash_valid,
+    installation_backup, open_detail_at,
+    ordinary_capture::Cancellation,
     ordinary_output::{Completed, Promotion},
     ordinary_wire::Selector,
-    profile_lock, spawn_detail_child, unlink_exact_detail, verify_and_sync_detail_file, write_json,
-    write_private_new,
+    owned_child_group_absent, profile_lock, remove_detail_stage, spawn_detail_child,
+    unlink_exact_detail, verify_and_sync_detail_file, write_json, write_private_new,
 };
 use crate::native_payload::OrdinaryBakeResources;
 use serde::{Deserialize, Serialize};
@@ -140,6 +142,73 @@ pub(super) struct Active {
 pub(super) enum Launch {
     Started(OwnedChild, Box<DetailJournal>),
     Unrecorded(OwnedChild, crate::LifecycleError),
+}
+
+#[derive(Serialize)]
+pub(crate) struct Cancelled {
+    record: Record,
+    reply: serde_json::Value,
+}
+
+impl Cancelled {
+    fn terminal_name(&self) -> String {
+        format!(
+            "native-ordinary-bake-cancelled-{}.json",
+            self.record.status.job_id
+        )
+    }
+
+    fn check_absence(&self) -> Result<()> {
+        let parent = super::pinned_output_parent(&self.record.status)?.ok_or_else(bad)?;
+        let directory = parent.try_clone_file()?;
+        let leaf = self.record.status.output.file_name().ok_or_else(bad)?;
+        if detail_stat_at(&directory, leaf)?.is_some() {
+            return Err(bad());
+        }
+        let wrapper_name = format!(".exhibitos-detail-{}", self.record.status.job_id);
+        let wrapper_name = OsStr::new(&wrapper_name);
+        if detail_stat_at(&directory, wrapper_name)?.is_some() {
+            let stage = self.record.stage.as_ref().ok_or_else(bad)?;
+            let wrapper =
+                open_detail_at(&directory, wrapper_name, libc::O_RDONLY | libc::O_DIRECTORY)?;
+            super::check_private_detail_directory(&wrapper)?;
+            if DirectoryIdentity::read(&wrapper)? != stage.wrapper {
+                return Err(bad());
+            }
+            detail_directory_names(&wrapper, 0)?;
+        }
+        parent.check()?;
+        if detail_stat_at(&directory, leaf)?.is_some() {
+            return Err(bad());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn status(
+        &self,
+        controller: &InstallationController,
+        token: &str,
+        current: &impl Fn() -> Result<()>,
+    ) -> Result<serde_json::Value> {
+        current()?;
+        with_location(controller, token, |root, _, owner| {
+            self.record.validate(owner)?;
+            let expected = serde_json::to_vec(self).map_err(|_| bad())?;
+            if installation_backup::source_bytes(
+                root,
+                &self.terminal_name(),
+                RECORD_LIMIT as u64,
+                true,
+            )? != expected
+            {
+                return Err(bad());
+            }
+            Ok(())
+        })?;
+        self.check_absence()?;
+        current()?;
+        Ok(self.reply.clone())
+    }
 }
 
 impl Active {
@@ -365,7 +434,77 @@ impl Active {
             current,
         )?;
         completed.recheck_durable(&controller, &token, current)?;
-        with_location(&controller, &token, |root, name, owner| {
+        self.retire_active()?;
+        Ok(completed)
+    }
+
+    pub(super) fn cancel(
+        mut self,
+        cancellation: &Cancellation,
+        returned_group: Option<u32>,
+        _commit: &MutexGuard<'_, ()>,
+        current: &impl Fn() -> Result<()>,
+    ) -> Result<Cancelled> {
+        current()?;
+        self.check()?;
+        if !cancellation.requested() || (self.launch_spent && !self.record.launch_attempted) {
+            return Err(bad());
+        }
+        let reply = if let Some(mut stage) = self.record.stage.clone() {
+            match (
+                self.record.launch_attempted,
+                stage.child_group,
+                returned_group,
+            ) {
+                (true, Some(original), Some(returned))
+                    if original == returned && owned_child_group_absent(original) =>
+                {
+                    stage.child_returned = true;
+                    self.update_stage(stage.clone())?;
+                }
+                (false, None, None) => {}
+                _ => return Err(bad()),
+            }
+            stage.cleanup = Some(DetailCleanup::Cancelled);
+            remove_detail_stage(&stage)?;
+            cancellation.cancelled_status(&stage, &DetailCleanup::Cancelled.status(&stage))?
+        } else {
+            if self.record.launch_attempted || returned_group.is_some() {
+                return Err(bad());
+            }
+            let mut scope = self.record.selector.clone();
+            scope.job_id = None;
+            let mut status = serde_json::to_value(&self.record.status).map_err(|_| bad())?;
+            status["format"] = serde_json::json!(2);
+            status["ordinaryBake"] = serde_json::to_value(scope).map_err(|_| bad())?;
+            status["state"] = serde_json::json!("cancelled");
+            status["errorCode"] = serde_json::json!("NATIVE_STATIC_CANCELLED");
+            status
+        };
+        let cancelled = Cancelled {
+            record: self.record.clone(),
+            reply,
+        };
+        cancelled.check_absence()?;
+        current()?;
+        with_location(&self.controller, &self.token, |root, _, owner| {
+            self.profile.check_path(root)?;
+            self.record.validate(owner)?;
+            let bytes = serde_json::to_vec(&cancelled).map_err(|_| bad())?;
+            write_private_new(root, &cancelled.terminal_name(), &bytes, RECORD_LIMIT)?;
+            self.profile
+                .try_clone_file()?
+                .sync_all()
+                .map_err(|_| bad())?;
+            Ok(())
+        })?;
+        cancelled.status(&self.controller, &self.token, current)?;
+        self.retire_active()?;
+        Ok(cancelled)
+    }
+
+    fn retire_active(&self) -> Result<()> {
+        with_location(&self.controller, &self.token, |root, name, owner| {
             self.profile.check_path(root)?;
             self.record.validate(owner)?;
             let directory = self.profile.try_clone_file()?;
@@ -388,7 +527,6 @@ impl Active {
                 return Err(bad());
             }
             Ok(())
-        })?;
-        Ok(completed)
+        })
     }
 }

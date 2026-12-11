@@ -19,6 +19,8 @@ mod adoption_pair;
 pub use adoption_pair::AdoptionPair;
 #[path = "native_static_viewer.rs"]
 mod static_viewer;
+#[path = "native_host_ordinary_bake.rs"]
+mod ordinary_bake;
 
 use std::sync::{
     Arc, Mutex,
@@ -173,6 +175,7 @@ pub struct Host {
     worker: Option<thread::JoinHandle<()>>,
     adoption: Option<crate::native_runtime::model_adoption::Operation>,
     exporter: super::installations::native_static_export::Exporter,
+    ordinary_bake: Option<ordinary_bake::Job>,
     static_viewer: Option<static_viewer::Viewer>,
     hoster: super::installations::native_hosting::Hoster,
 }
@@ -193,6 +196,7 @@ impl Host {
     pub fn new(controller: Arc<InstallationController>, resources: PathBuf) -> Self {
         Self {
             exporter: super::installations::native_static_export::Exporter::new(controller.clone()),
+            ordinary_bake: None,
             static_viewer: None,
             hoster: super::installations::native_hosting::Hoster::new(controller.clone()),
             controller,
@@ -1123,13 +1127,6 @@ impl Host {
         if request.version != 1 || request.id > 9_007_199_254_740_991 {
             return Err(err("NATIVE_PROTOCOL_INVALID"));
         }
-        // Parsing is independent of producer and Runtime admission. This
-        // staged protocol must not reach legacy work or allocate a job.
-        if matches!(&request.command, UiCommand::OrdinaryBakeFollowup { .. })
-            || matches!(&request.command, UiCommand::StaticExport { export, .. } if export.ordinary_bake.is_some())
-        {
-            return Err(err("NATIVE_ORDINARY_BAKE_UNAVAILABLE"));
-        }
         let competing_effect = match &request.command {
             UiCommand::NativePrepare { selection_token, .. }
             | UiCommand::NativeStart { selection_token, .. }
@@ -1236,6 +1233,18 @@ impl Host {
             _ => false,
         };
         if detail_fenced { return Err(err("NATIVE_STATIC_DETAIL_BUSY")); }
+        let request = Request {
+            command: match request.command {
+                UiCommand::StaticExport { selection_token, export } if export.ordinary_bake.is_some() => {
+                    return self.start_ordinary_bake(&selection_token, export);
+                }
+                UiCommand::OrdinaryBakeFollowup { selection_token, followup } => {
+                    return self.follow_ordinary_bake(&selection_token, followup);
+                }
+                command => command,
+            },
+            ..request
+        };
         let (selected_busy, selected_import_busy) = {
             let state = self.state.lock().map_err(|_| err("NATIVE_HOST_UNAVAILABLE"))?;
             (state.selected_oex && state.busy, state.selected_oex && state.busy && state.operation == "importing_oex")
@@ -1806,11 +1815,12 @@ impl Host {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+        let ordinary_child_returned = self.ordinary_bake.as_mut().is_none_or(ordinary_bake::Job::shutdown);
         if let Ok(mut state) = self.state.lock()
             && let Some(session) = state.session.take()
         {
             drop(state);
-            if detail_child_returned {
+            if detail_child_returned && ordinary_child_returned {
                 drop(session);
             } else {
                 // The durable detail record still holds the reservation.
