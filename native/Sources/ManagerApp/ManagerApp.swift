@@ -499,10 +499,12 @@ final class ManagerModel: ObservableObject {
     }
     private func bindStaticExport() async {
         guard native?.configuration?.kind == "personal", let bridge, let context else { return }
-        await staticExport.connect(runtimeGeneration: { [weak self] in
-            guard let self, self.bridge === bridge, self.context?.selectionToken == context.selectionToken,
-                  self.context?.activeId == context.activeId else { return nil }
-            return self.native?.runtime?.jobId
+        await staticExport.connect(connectionIsCurrent: { [weak self] in
+            guard let self else { return false }
+            return self.bridge === bridge && self.context?.selectionToken == context.selectionToken
+                && self.context?.activeId == context.activeId
+        }, runtimeGeneration: { [weak self] in
+            self?.native?.runtime?.jobId
         }, mayStart: { [weak self] in
             guard let self else { return false }
             return self.ready && !self.busy && !self.quitting && !self.pendingRestoration

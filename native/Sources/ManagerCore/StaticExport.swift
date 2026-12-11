@@ -5,8 +5,8 @@ public enum NativeRoomIndirectRecipe: String, Codable, Sendable {
     case diffuseOneBounceRGBA8V1 = "room-diffuse-one-bounce-rgba8-v1"
 }
 
-public struct NativeStaticRoomIndirectBake: Codable, Sendable {
-    public enum Status: String, Codable, Sendable {
+public struct NativeStaticRoomIndirectBake: Codable, Equatable, Sendable {
+    public enum Status: String, Codable, Equatable, Sendable {
         case baked
         case liveFallback = "live-fallback"
     }
@@ -15,7 +15,7 @@ public struct NativeStaticRoomIndirectBake: Codable, Sendable {
     public let descriptorSha256: String?, rooms: UInt64?, textureBytes: UInt64?
 }
 
-public struct NativeStaticExportReceipt: Codable, Sendable {
+public struct NativeStaticExportReceipt: Codable, Equatable, Sendable {
     public let publicationId: String, revisionSha256: String, indexSha256: String, manifestSha256: String
     public let files: UInt64, bytes: UInt64, output: String
     public let indirectBake: NativeStaticRoomIndirectBake?
@@ -38,20 +38,33 @@ public struct NativeStaticExportStatus: Codable, Sendable {
     var outputParentIdentity: OutputParentIdentity? = nil
     public var running: Bool { state == "running" }
 
-    public func matchesRequest(_ publication: NativePublication, output: URL, privateEditor: Bool) -> Bool {
+    public func matchesRequest(_ publication: NativePublication, output: URL, privateEditor: Bool,
+                               roomIndirect: NativeRoomIndirectRecipe? = nil) -> Bool {
         format == 1 && UUID(uuidString: jobId) != nil && hasConsistentOutcome
             && publicationId == publication.publicationId && revisionSha256 == publication.revisionSha256
             && self.output == output.path && (self.privateEditor ?? false) == privateEditor
+            && self.roomIndirect?.rawValue == roomIndirect?.rawValue
+    }
+
+    public var hasUnconfirmedCommit: Bool {
+        guard state == "interrupted", errorCode == "NATIVE_STATIC_OUTPUT_COMMIT_UNCONFIRMED",
+              let receipt else { return false }
+        return receiptMatchesOutput(receipt)
     }
 
     public var hasConsistentOutcome: Bool {
         if state == "completed" { return receipt.map(hasMatchingReceipt) == true }
+        if errorCode == "NATIVE_STATIC_OUTPUT_COMMIT_UNCONFIRMED" { return hasUnconfirmedCommit }
         return receipt == nil && (running || ["failed", "cancelled", "interrupted"].contains(state))
     }
 
     public func hasMatchingReceipt(_ receipt: NativeStaticExportReceipt) -> Bool {
-        state == "completed" && errorCode == nil && receipt.publicationId == publicationId
-            && receipt.revisionSha256 == revisionSha256 && receipt.output == output
+        state == "completed" && errorCode == nil && receiptMatchesOutput(receipt)
+    }
+
+    private func receiptMatchesOutput(_ receipt: NativeStaticExportReceipt) -> Bool {
+        receipt.publicationId == publicationId && receipt.revisionSha256 == revisionSha256
+            && receipt.output == output && (receipt.indirectBake != nil) == (roomIndirect != nil)
     }
 
     func canReuse(publicationId: String, output: String) throws -> Bool {
