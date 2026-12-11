@@ -23,6 +23,7 @@ struct Record {
     runtime_manifest_sha256: String,
     status: Status,
     stage: Option<DetailJournal>,
+    launch_attempted: bool,
 }
 
 impl Record {
@@ -42,6 +43,7 @@ impl Record {
             || status.room_indirect_binding.is_some()
             || status.receipt.is_some()
             || status.error_code.is_some()
+            || (self.launch_attempted && self.stage.is_none())
             || !hash_valid(&status.revision_sha256)
             || !super::uuid(&status.publication_id)
             || (
@@ -59,6 +61,7 @@ impl Record {
                 || Some(stage.parent) != status.output_parent_identity
                 || stage.cleanup.is_some()
                 || (stage.manifest_sha256.is_some() && stage.child_group.is_none())
+                || (stage.child_group.is_some() && !self.launch_attempted)
             {
                 return Err(bad());
             }
@@ -131,6 +134,12 @@ pub(super) struct Active {
     token: String,
     profile: DirectoryPin,
     record: Record,
+    launch_spent: bool,
+}
+
+pub(super) enum Launch {
+    Started(OwnedChild, Box<DetailJournal>),
+    Unrecorded(OwnedChild, crate::LifecycleError),
 }
 
 impl Active {
@@ -155,7 +164,9 @@ impl Active {
                 runtime_manifest_sha256,
                 status,
                 stage: None,
+                launch_attempted: false,
             },
+            launch_spent: false,
         };
         active.store(&active.record, true)?;
         Ok(active)
@@ -256,9 +267,11 @@ impl Active {
         resources: &OrdinaryBakeResources,
         web_port: u16,
         current: &impl Fn() -> Result<()>,
-    ) -> Result<(OwnedChild, DetailJournal)> {
+    ) -> Result<Launch> {
         let mut journal = self.record.stage.clone().ok_or_else(bad)?;
-        if journal.child_group.is_some()
+        if self.launch_spent
+            || self.record.launch_attempted
+            || journal.child_group.is_some()
             || web_port < 1024
             || resources.manifest_sha256 != self.record.runtime_manifest_sha256
         {
@@ -282,12 +295,23 @@ impl Active {
         current()?;
         self.check()?;
         stage.check(&journal)?;
+        // Consume this exact launch before the OS can see it. Even an
+        // interrupted record or spawn cannot mint another attempt.
+        self.launch_spent = true;
+        let mut attempted = self.record.clone();
+        attempted.launch_attempted = true;
+        self.store(&attempted, false)?;
+        self.record = attempted;
+        current()?;
+        stage.check(&journal)?;
         let child = OwnedChild(spawn_detail_child(command, &stage.directory).map_err(|_| bad())?);
         journal.child_group = Some(child.0.id());
         // The Worker will wait on stdin. The original process group is durable
         // before any frame can authorize its different per-job effects.
-        self.update_stage(journal.clone())?;
-        Ok((child, journal))
+        match self.update_stage(journal.clone()) {
+            Ok(()) => Ok(Launch::Started(child, Box::new(journal))),
+            Err(error) => Ok(Launch::Unrecorded(child, error)),
+        }
     }
 
     pub(super) fn verified_staging(&mut self, receipt: &Receipt) -> Result<()> {

@@ -2455,7 +2455,7 @@ impl Session {
         })
     }
 
-    fn check_ordinary_bake_session(&mut self, generation: &str) -> Result<()> {
+    pub(crate) fn check_ordinary_bake_session(&mut self, generation: &str) -> Result<()> {
         let unavailable = || err("NATIVE_ORDINARY_BAKE_UNAVAILABLE");
         if self.job_id.as_deref() != Some(generation) || self.state != "ready" || !self.readiness.ready
             || self.oex_upload_selection_started || self.selected_furnishing_import() || self.auxiliary.is_some()

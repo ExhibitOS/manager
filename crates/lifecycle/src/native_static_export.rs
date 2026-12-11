@@ -20,6 +20,8 @@ mod ordinary_descriptor;
 pub(crate) mod ordinary_output;
 #[path = "native_static_export_ordinary_active.rs"]
 mod ordinary_active;
+#[path = "native_static_export_ordinary_run.rs"]
+pub(crate) mod ordinary_run;
 #[path = "native_static_export_room_indirect.rs"]
 mod room_indirect;
 pub use room_indirect::{IndirectBake, RoomIndirect};

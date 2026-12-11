@@ -72,7 +72,7 @@ impl Peer {
         &self.cancelled
     }
 
-    fn check(&self) -> Result<()> {
+    pub(super) fn check(&self) -> Result<()> {
         if self.cancelled.load(Ordering::Acquire) || Instant::now() >= self.deadline {
             return Err(held());
         }
