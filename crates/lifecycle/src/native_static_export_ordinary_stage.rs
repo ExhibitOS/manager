@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Rejoin the same held ordinary source before the observer and final ACK.
 use super::{
-    BTreeMap, BTreeSet, DetailJournal, DetailNode, DetailStage, DetailTree, File, Manifest, OsStr,
-    Receipt, Result, bad, digest, export_manifest, hash_valid, open_stage_entry,
+    BTreeMap, BTreeSet, DetailJournal, DetailNode, DetailStage, DetailTree, DirectoryIdentity,
+    File, Manifest, OsStr, Receipt, Result, bad, digest, export_manifest, hash_valid,
+    open_stage_entry,
     ordinary_wire::{Quality, Source},
     verify_and_sync_detail_file, verify_detail_stage, verify_detail_stage_with,
 };
@@ -21,18 +22,33 @@ pub(super) struct VerifiedBase {
     pub(super) source: Source,
     manifest: Manifest,
     tree: DetailTree,
+    stage: DirectoryIdentity,
+    job_id: String,
+    runtime_generation: String,
 }
 
 impl VerifiedBase {
+    fn check_stage(&self, stage: &DetailStage, journal: &DetailJournal) -> Result<()> {
+        stage.check(journal)?;
+        if self.stage != journal.stage
+            || self.stage != DirectoryIdentity::read(&stage.directory)?
+            || self.job_id != journal.status.job_id
+            || self.runtime_generation != journal.runtime_generation
+        {
+            return Err(bad());
+        }
+        Ok(())
+    }
+
     pub(super) fn recheck(
         &self,
         stage: &DetailStage,
         journal: &DetailJournal,
         check: &impl Fn() -> Result<()>,
     ) -> Result<()> {
-        stage.check(journal)?;
+        self.check_stage(stage, journal)?;
         self.tree.recheck(&stage.directory, check)?;
-        stage.check(journal)
+        self.check_stage(stage, journal)
     }
 }
 
@@ -169,6 +185,9 @@ pub(super) fn verify_base(
         source,
         manifest,
         tree,
+        stage: journal.stage,
+        job_id: journal.status.job_id.clone(),
+        runtime_generation: journal.runtime_generation.clone(),
     };
     base.recheck(stage, journal, check)?;
     Ok(base)
@@ -216,6 +235,7 @@ pub(super) fn verify_final(
     projection_policy_sha256: &str,
     check: &impl Fn() -> Result<()>,
 ) -> Result<(Receipt, DetailTree)> {
+    base.check_stage(stage, journal)?;
     if final_sha256 == base.receipt.manifest_sha256
         || !hash_valid(inventory_sha256)
         || !hash_valid(projection_policy_sha256)
@@ -310,6 +330,6 @@ pub(super) fn verify_final(
         return Err(bad());
     }
     tree.recheck(&stage.directory, check)?;
-    stage.check(journal)?;
+    base.check_stage(stage, journal)?;
     Ok((receipt, tree))
 }
