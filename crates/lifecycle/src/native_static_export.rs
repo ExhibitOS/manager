@@ -18,6 +18,8 @@ mod ordinary_job;
 mod ordinary_descriptor;
 #[path = "native_static_export_ordinary_output.rs"]
 pub(crate) mod ordinary_output;
+#[path = "native_static_export_ordinary_active.rs"]
+mod ordinary_active;
 #[path = "native_static_export_room_indirect.rs"]
 mod room_indirect;
 pub use room_indirect::{IndirectBake, RoomIndirect};
@@ -1020,6 +1022,12 @@ impl DetailStage {
     fn create(status: &Status) -> Result<Self> {
         let parent_path = status.output.parent().ok_or_else(bad)?;
         let parent = DirectoryPin::open(parent_path)?;
+        Self::create_in_parent(status, parent)
+    }
+
+    fn create_in_parent(status: &Status, parent: DirectoryPin) -> Result<Self> {
+        let parent_path = status.output.parent().ok_or_else(bad)?;
+        parent.check_path(parent_path)?;
         let parent_file = parent.try_clone_file()?;
         let wrapper_name = format!(".exhibitos-detail-{}", status.job_id);
         let wrapper = create_detail_directory(&parent_file, OsStr::new(&wrapper_name))?;
@@ -2258,6 +2266,9 @@ impl Exporter {
     }
     pub(crate) fn detail_held(&self, token: &str) -> Result<bool> {
         Ok(self.controller.read_detail_journal(token)?.is_some())
+    }
+    pub(crate) fn ordinary_bake_held(&self, token: &str) -> Result<bool> {
+        ordinary_active::held(&self.controller, token)
     }
     pub(crate) fn stop_detail_child(&mut self, token: Option<&str>) -> Result<()> {
         let Some(token) = token.map(str::to_owned).or_else(|| self.detail_token.clone()) else {

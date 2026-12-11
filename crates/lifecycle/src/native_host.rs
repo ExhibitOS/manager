@@ -1130,6 +1130,31 @@ impl Host {
         {
             return Err(err("NATIVE_ORDINARY_BAKE_UNAVAILABLE"));
         }
+        let competing_effect = match &request.command {
+            UiCommand::NativePrepare { selection_token, .. }
+            | UiCommand::NativeStart { selection_token, .. }
+            | UiCommand::NativeStop { selection_token }
+            | UiCommand::NativeBackup { selection_token, .. }
+            | UiCommand::NativeMaintenance { selection_token, .. }
+            | UiCommand::NativeAuthoringSession { selection_token }
+            | UiCommand::NativeModelAdoption { selection_token, .. }
+            | UiCommand::NativeHosting { selection_token, .. }
+            | UiCommand::NativeOexSelect { selection_token }
+            | UiCommand::NativeOexRun { selection_token }
+            | UiCommand::SaveDocumentState { selection_token, .. }
+            | UiCommand::SavePublicationState { selection_token, .. }
+            | UiCommand::SaveUploadState { selection_token, .. }
+            | UiCommand::SaveOEXImportState { selection_token, .. }
+            | UiCommand::StaticExport { selection_token, .. }
+            | UiCommand::StaticExportCancel { selection_token }
+            | UiCommand::StaticViewerOpen { selection_token, .. } => Some(selection_token),
+            _ => None,
+        };
+        if let Some(token) = competing_effect
+            && self.exporter.ordinary_bake_held(token)?
+        {
+            return Err(err("NATIVE_STATIC_STOP_PENDING"));
+        }
         if self.private_exb_maintenance {
             use super::installations::native_maintenance::Input;
             let recovery = self.fresh_ordinary_root.is_some();

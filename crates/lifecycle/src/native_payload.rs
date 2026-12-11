@@ -101,6 +101,9 @@ const STATIC_DETAIL_MODULES: &[&str] = &[
 
 const ORDINARY_BAKE_MARKER: &str = "platform/scripts/native-ordinary-bake-capability-v1.json";
 const ORDINARY_BAKE_MARKER_SHA256: &str = "d13876d223bec75aa7a95326aa6683178c2ce635575df226df13487d1adc3272";
+const ORDINARY_BAKE_PLANNER: &str = "platform/scripts/native-stock-primary-shadow-plan.mjs";
+const ORDINARY_BAKE_STAGE_READER: &str = "platform/scripts/local-static-publication-source.mjs";
+const ORDINARY_BAKE_RENDERER: &str = "platform/apps/web/dist-private-static-shadow/renderer.js";
 const ORDINARY_BAKE_ROLES: &[&str] = &[
     "platform/scripts/native-ordinary-bake-capability.mjs",
     "platform/scripts/native-ordinary-bake-export-runner.mjs",
@@ -109,13 +112,25 @@ const ORDINARY_BAKE_ROLES: &[&str] = &[
     "platform/scripts/native-ordinary-shadow-observer.mjs",
     "platform/scripts/native-static-export.mjs",
     "platform/scripts/export-static-publication.mjs",
-    "platform/scripts/local-static-publication-source.mjs",
-    "platform/scripts/native-stock-primary-shadow-plan.mjs",
-    "platform/apps/web/dist-private-static-shadow/renderer.js",
+    ORDINARY_BAKE_STAGE_READER,
+    ORDINARY_BAKE_PLANNER,
+    ORDINARY_BAKE_RENDERER,
     "platform/apps/api/dist/native-ordinary-bake-http.js",
     "platform/apps/api/dist/native-ordinary-bake-proof.js",
     "platform/apps/api/dist/native-ordinary-bake-transaction.js",
 ];
+
+pub(crate) struct OrdinaryBakeResources {
+    pub(crate) node: PathBuf,
+    pub(crate) script: PathBuf,
+    pub(crate) runtime: PathBuf,
+    pub(crate) manifest_sha256: String,
+    pub(crate) planner_bytes: u64,
+    pub(crate) planner_sha256: String,
+    pub(crate) stage_reader_bytes: u64,
+    pub(crate) stage_reader_sha256: String,
+    pub(crate) renderer_sha256: String,
+}
 
 // Optional package inventory only. The existing opener admits the platform,
 // signature and bytes, and the original live owner must still admit a job.
@@ -8953,6 +8968,28 @@ impl Payload {
             return Err(err("NATIVE_ORDINARY_BAKE_UNAVAILABLE"));
         }
         self.recheck()
+    }
+
+    pub(crate) fn ordinary_bake_resources(&self) -> Result<OrdinaryBakeResources> {
+        self.check_ordinary_bake_runtime()?;
+        let unavailable = || err("NATIVE_ORDINARY_BAKE_UNAVAILABLE");
+        if self.workspace_furnishing_catalog()? != Some(WorkspaceFurnishingCatalog::DefaultCatalogue057) {
+            return Err(unavailable());
+        }
+        let pin = |path: &str, limit: u64| -> Result<(u64, String)> {
+            let file = self.manifest.files.iter().find(|row| row.path == path).ok_or_else(unavailable)?;
+            let bytes = file.bytes.filter(|bytes| (1..=limit).contains(bytes)).ok_or_else(unavailable)?;
+            let sha256 = file.sha256.as_ref().filter(|sha| hash_valid(sha)).ok_or_else(unavailable)?;
+            Ok((bytes, sha256.clone()))
+        };
+        let (planner_bytes, planner_sha256) = pin(ORDINARY_BAKE_PLANNER, 25 * 1024 * 1024)?;
+        let (stage_reader_bytes, stage_reader_sha256) = pin(ORDINARY_BAKE_STAGE_READER, 2 * 1024 * 1024)?;
+        let (_, renderer_sha256) = pin(ORDINARY_BAKE_RENDERER, 25 * 1024 * 1024)?;
+        let (script, _) = self.static_export_resources(false)?;
+        Ok(OrdinaryBakeResources {
+            node: self.node(), script, runtime: self.root.clone(), manifest_sha256: self.manifest_sha256.clone(),
+            planner_bytes, planner_sha256, stage_reader_bytes, stage_reader_sha256, renderer_sha256,
+        })
     }
     #[cfg(all(feature = "workspace-v5-owner-validation", debug_assertions))]
     pub(crate) fn static_refresh_inventory(bytes: &[u8], expected: (&str, &str, &str))

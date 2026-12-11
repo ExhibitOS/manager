@@ -194,6 +194,17 @@ impl Completed {
         self.output.check()
     }
 
+    pub(super) fn recheck_durable(
+        &self,
+        controller: &InstallationController,
+        token: &str,
+        current: &impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        current()?;
+        controller.with_ordinary_bake_completion(token, &self.record, false)?;
+        self.recheck(current)
+    }
+
     pub(crate) fn status(
         &self,
         controller: &InstallationController,
@@ -203,8 +214,7 @@ impl Completed {
     ) -> Result<serde_json::Value> {
         current()?;
         let result = self.record.status_reply(selector)?;
-        controller.with_ordinary_bake_completion(token, &self.record, false)?;
-        self.recheck(current)?;
+        self.recheck_durable(controller, token, current)?;
         Ok(result)
     }
 
@@ -220,8 +230,7 @@ impl Completed {
         if selector != &self.record.ordinary_bake {
             return Err(bad());
         }
-        controller.with_ordinary_bake_completion(token, &self.record, false)?;
-        self.recheck(current)?;
+        self.recheck_durable(controller, token, current)?;
         peer.returned_capture(selector, &self.record.base_manifest_sha256)
     }
 
@@ -240,8 +249,7 @@ impl Completed {
         {
             return Err(err("NATIVE_STATIC_VIEWER_RECEIPT_INVALID"));
         }
-        controller.with_ordinary_bake_completion(token, &self.record, false)?;
-        self.recheck(current)?;
+        self.recheck_durable(controller, token, current)?;
         let identity = self.record.root_identity;
         Ok((
             &self.record.receipt,
