@@ -346,6 +346,22 @@ impl Owner {
         self.scope.job_id.as_deref() == Some(job_id)
     }
 
+    #[cfg(test)]
+    pub(crate) fn viewer_route_fixture() -> Self {
+        let scope = Selector {
+            kind: super::ordinary_wire::Kind::OrdinaryStaticShadowV1,
+            attempt_id: Uuid::new_v4().to_string(),
+            runtime_generation: Uuid::new_v4().to_string(),
+            job_id: Some(Uuid::new_v4().to_string()),
+        };
+        Self {
+            peer: Peer::new(scope.clone(), Instant::now() + Duration::from_secs(30)).unwrap(),
+            scope,
+            gate: Arc::new(Mutex::new(())),
+            settlement_started: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
     pub(crate) fn publish_return(&self, publish: impl FnOnce() -> Result<()>) -> Result<()> {
         let _commit = self.gate.lock().map_err(|_| bad())?;
         publish()

@@ -32,6 +32,7 @@ pub(super) struct Viewer {
 pub(super) struct OrdinaryViewer {
     id: String,
     child: Child,
+    runtime_manifest: String,
     events: Option<mpsc::Receiver<Listener>>,
     reader: Option<thread::JoinHandle<()>>,
     port: Option<u16>,
@@ -176,6 +177,22 @@ impl Viewer {
 }
 
 impl OrdinaryViewer {
+    #[cfg(test)]
+    pub(super) fn unconfirmed_fixture(id: String) -> Self {
+        Self {
+            id,
+            child: Command::new("/usr/bin/true")
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+            runtime_manifest: "d".repeat(64),
+            events: None,
+            reader: None,
+            port: None,
+            closed: false,
+        }
+    }
+
     pub(super) fn open(
         owned: &mut Option<Self>,
         payload: &Payload,
@@ -204,6 +221,7 @@ impl OrdinaryViewer {
         *owned = Some(Self {
             id: id.clone(),
             child,
+            runtime_manifest: runtime.manifest_sha256,
             events: None,
             reader: None,
             port: None,
@@ -245,6 +263,34 @@ impl OrdinaryViewer {
 
     pub(super) fn matches(&self, id: &str) -> bool {
         self.id == id
+    }
+
+    pub(super) fn runtime_manifest(&self) -> &str {
+        &self.runtime_manifest
+    }
+
+    pub(super) fn return_on_disconnect(&mut self) {
+        if self.close().is_ok() {
+            return;
+        }
+        // The authorized pipe EOF has already been sent. A missing or
+        // malformed close receipt cannot acknowledge Close. Keep the original
+        // process owner while its group or stdout reader is still live.
+        loop {
+            if matches!(self.child.try_wait(), Ok(Some(_)))
+                && owned_child_group_absent(self.child.id())
+                && self
+                    .reader
+                    .as_ref()
+                    .is_none_or(thread::JoinHandle::is_finished)
+            {
+                if let Some(reader) = self.reader.take() {
+                    let _ = reader.join();
+                }
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
     }
 
     pub(super) fn close(&mut self) -> Result<()> {
@@ -301,6 +347,7 @@ mod tests {
     #[test]
     fn ordinary_listener_return_requires_the_startup_port_then_eof() {
         use std::io::Cursor;
+        assert!(!closed_listener(&mut Cursor::new(b""), 43210));
 
         let mut original = Cursor::new(b"43210\nclosed 43210\n");
         assert_eq!(port_line(&mut original, ""), Some(43210));

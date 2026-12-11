@@ -78,12 +78,8 @@ impl Job {
         {
             return false;
         }
-        if self
-            .viewer
-            .as_mut()
-            .is_some_and(|viewer| viewer.close().is_err())
-        {
-            return false;
+        if let Some(viewer) = &mut self.viewer {
+            viewer.return_on_disconnect();
         }
         self.viewer = None;
         self.phase
@@ -359,6 +355,11 @@ impl Host {
             shared: self.state.clone(),
             session: Some(session),
         };
+        lease
+            .session
+            .as_mut()
+            .ok_or_else(held)?
+            .check_ordinary_viewer_session(generation, viewer.runtime_manifest())?;
         viewer.close()?;
         check_owner(&self.controller, &self.state, token, &root, generation)?;
         lease.return_bake_session(&root, generation)?;
@@ -442,5 +443,63 @@ impl Host {
                 job.status(&self.controller, &selector, &current)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::installations::native_ui::{Command, Request};
+    use std::{fs, os::unix::fs::PermissionsExt};
+    use uuid::Uuid;
+
+    #[test]
+    fn viewer_close_does_not_borrow_legacy_ack_for_an_ordinary_reservation() {
+        let parent = std::env::temp_dir().join(format!("ordinary-close-scope-{}", Uuid::new_v4()));
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        let parent = parent.canonicalize().unwrap();
+        let controller =
+            Arc::new(InstallationController::new(parent.join("profile"), None).unwrap());
+        let token = controller.context().unwrap().selection_token;
+        let mut host = Host::new(controller, parent.join("unused-resources"));
+        let known_ordinary = Uuid::new_v4().to_string();
+        let unrelated = Uuid::new_v4().to_string();
+        let request = |id, viewer_id: &str| Request {
+            version: 1,
+            id,
+            command: Command::StaticViewerClose {
+                selection_token: token.clone(),
+                viewer_id: viewer_id.into(),
+            },
+        };
+        host.ordinary_bake = Some(Job {
+            token: token.clone(),
+            root: host.selected(&token).unwrap(),
+            owner: Owner::viewer_route_fixture(),
+            admitted: Value::Null,
+            phase: Arc::new(Mutex::new(Phase::Held)),
+            worker: None,
+            viewer: None,
+            returned_viewers: BTreeSet::from([known_ordinary.clone()]),
+        });
+        assert_eq!(
+            host.handle(request(1, &unrelated)).unwrap(),
+            serde_json::json!({"closed":true})
+        );
+        assert_eq!(
+            host.handle(request(2, &known_ordinary)).unwrap_err().code,
+            "NATIVE_STATIC_STOP_PENDING"
+        );
+        let live_id = Uuid::new_v4().to_string();
+        host.ordinary_bake.as_mut().unwrap().viewer =
+            Some(OrdinaryViewer::unconfirmed_fixture(live_id));
+        assert_eq!(
+            host.handle(request(3, &unrelated)).unwrap_err().code,
+            "NATIVE_STATIC_STOP_PENDING"
+        );
+        assert!(host.ordinary_bake.as_ref().unwrap().viewer.is_some());
+        drop(host);
+        fs::remove_dir_all(parent).unwrap();
     }
 }
