@@ -76,7 +76,7 @@ final class StaticExportModel: ObservableObject {
         return result.receipt
     }
     @Published private var ordinaryBakeViewerOwner: NativeOrdinaryBakeRun?
-    @Published private(set) var ordinaryBakeViewerPresentation: NativeOrdinaryBakeViewerPresentation?
+    @Published private var ordinaryBakeViewerPresentation: NativeOrdinaryBakeViewerPresentation?
     @Published private var ordinaryBakePresenterID: UUID?
     private var retainedBakeViewerPresentation: NativeOrdinaryBakeViewerPresentation?
     private var ordinaryBakeViewerCloseBudget: (local: Duration, helper: Duration)?
@@ -402,9 +402,14 @@ final class StaticExportModel: ObservableObject {
     func detachOrdinaryBakePresenter(_ id: UUID) {
         guard ordinaryBakePresenterID == id else { return }
         ordinaryBakePresenterID = nil
-        if let presentation = ordinaryBakeViewerPresentation, presentation.withdrawBeforeMount() {
-            ordinaryBakeViewerPresentation = nil
-        }
+        _ = ordinaryBakeViewerPresentation?.withdrawBeforeMount()
+        // Detachment withdraws the sheet, not the original Viewer custody.
+        ordinaryBakeViewerPresentation = nil
+    }
+
+    func visibleOrdinaryBakeViewer(for presenter: UUID) -> NativeOrdinaryBakeViewerPresentation? {
+        guard ordinaryBakePresenterID == presenter else { return nil }
+        return ordinaryBakeViewerPresentation
     }
 
     var canOpenOrdinaryBakeViewer: Bool {
@@ -576,7 +581,10 @@ struct NativeOrdinaryBakeViewerHost: ViewModifier {
                     .padding()
                 }
             }
-            .sheet(item: Binding(get: { model.ordinaryBakeViewerPresentation }, set: { _ in })) { presentation in
+            .sheet(item: Binding<NativeOrdinaryBakeViewerPresentation?>(get: {
+                guard let attachment, attachment.model === model else { return nil }
+                return model.visibleOrdinaryBakeViewer(for: attachment.id)
+            }, set: { _ in })) { presentation in
                 NativeStaticViewerSheet(entry: presentation.entry, close: {
                     Task { await model.closeOrdinaryBakeViewer(id: presentation.id) }
                 }, ordinaryBake: presentation)
