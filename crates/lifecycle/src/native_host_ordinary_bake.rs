@@ -285,6 +285,14 @@ impl Host {
                 let phase = job.phase.lock().map_err(|_| held())?;
                 match &*phase {
                     Phase::Running => job.owner.capture(&selector, capture),
+                    Phase::Returning if matches!(capture, Capture::Offer) => {
+                        job.owner.pending_return(&selector)
+                    }
+                    Phase::Returned(_)
+                        if !job.worker_returned() && matches!(capture, Capture::Offer) =>
+                    {
+                        job.owner.pending_return(&selector)
+                    }
                     Phase::Returned(Outcome::Completed(completed))
                         if job.worker_returned() && matches!(capture, Capture::Offer) =>
                     {

@@ -115,14 +115,18 @@ pub(super) fn held(controller: &InstallationController, token: &str) -> Result<b
     let Some(profile) = &controller.profile else {
         return Ok(false);
     };
-    let exists = controller.with_current(token, |service| {
-        let name = active_name(&service.root);
-        match fs::symlink_metadata(profile.root.join(name)) {
-            Ok(_) => Ok(true),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(_) => Err(bad()),
+    let exists = {
+        let current = controller.current.try_read().map_err(|_| bad())?;
+        if current.token != token {
+            return Ok(false);
         }
-    })?;
+        let name = active_name(&current.path);
+        match fs::symlink_metadata(profile.root.join(name)) {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => return Err(bad()),
+        }
+    };
     if !exists {
         return Ok(false);
     }

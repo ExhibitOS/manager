@@ -347,6 +347,18 @@ impl Owner {
         publish()
     }
 
+    pub(crate) fn pending_return(&self, selector: &Selector) -> Result<serde_json::Value> {
+        if selector != &self.scope {
+            return Err(err("NATIVE_STATIC_STOP_PENDING"));
+        }
+        self.peer.check()?;
+        Ok(serde_json::json!({
+            "format": 2,
+            "ordinaryBake": self.scope,
+            "capture": {"kind": "pending"},
+        }))
+    }
+
     pub(crate) fn capture(
         &self,
         selector: &Selector,
