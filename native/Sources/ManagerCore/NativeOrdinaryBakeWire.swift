@@ -323,9 +323,52 @@ extension NativeOrdinaryBakeWire {
         }
     }
 
+    enum ViewerOperation {
+        case open
+        case close(viewerId: String)
+
+        var command: String {
+            switch self {
+            case .open: "static_viewer_open"
+            case .close: "static_viewer_close"
+            }
+        }
+
+        func identifier(for selector: NativeOrdinaryBakeSelector) throws -> String {
+            guard selector.valid, let job = selector.jobId else { throw NativeOrdinaryBakeWire.protocolFailure }
+            switch self {
+            case .open: return job
+            case .close(let viewerId):
+                guard NativeOrdinaryBakeSelector.isCanonicalID(viewerId) else { throw NativeOrdinaryBakeWire.protocolFailure }
+                return viewerId
+            }
+        }
+    }
+
+    static func viewerEntry(_ value: DocumentValue, data: Data) throws -> NativeStaticViewerEntry {
+        let fields = try object(value, keys: ["viewerId", "url", "authorization", "revisionSha256"])
+        guard let id = fields["viewerId"]?.string, NativeOrdinaryBakeSelector.isCanonicalID(id),
+              let revision = fields["revisionSha256"]?.string, isSHA256(revision),
+              let authorization = fields["authorization"]?.string, authorization.hasPrefix("Bearer "),
+              authorization.utf8.count == 39, authorization.utf8.dropFirst(7).allSatisfy({
+                  (48...57).contains($0) || (97...102).contains($0)
+              }),
+              let string = fields["url"]?.string, let components = URLComponents(string: string),
+              let port = components.port, (1024...65_535).contains(port),
+              string == "http://127.0.0.1:\(port)/index.html" else { throw protocolFailure }
+        return try JSONDecoder().decode(NativeStaticViewerEntry.self, from: data)
+    }
+
+    static func verifyViewerClose(_ value: DocumentValue) throws {
+        let fields = try object(value, keys: ["closed"])
+        guard fields["closed"] == .bool(true) else { throw protocolFailure }
+    }
+
     enum Reply: Sendable {
         case status(StatusReply)
         case capture(CaptureReply)
+        case viewerOpened(NativeStaticViewerEntry)
+        case viewerClosed
     }
 
     static func replyEnvelope(_ bytes: Data, id: UInt64) throws -> [String: Any] {

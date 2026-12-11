@@ -609,6 +609,7 @@ extension NativeBridge {
     private final class OrdinaryBakeLine {
         let id: UInt64
         let command: String
+        let viewerIdentifier: String?
         let selectionToken: String
         let activeId: String
         let selector: NativeOrdinaryBakeSelector
@@ -618,9 +619,10 @@ extension NativeBridge {
         var damaged = false
 
         init(id: UInt64, command: String, context: Context, selector: NativeOrdinaryBakeSelector,
-             lifetime: NativeOrdinaryBakeLifetime, data: Data) {
+             lifetime: NativeOrdinaryBakeLifetime, viewerIdentifier: String?, data: Data) {
             self.id = id
             self.command = command
+            self.viewerIdentifier = viewerIdentifier
             selectionToken = context.selectionToken
             activeId = context.activeId
             self.selector = selector
@@ -684,6 +686,30 @@ extension NativeBridge {
         return reply
     }
 
+    /// Reuse the closed existing Viewer wire on the exact original
+    /// completed Bake owner. Only a fully sent original Viewer line may
+    /// continue its reply drain; this path never starts a second request.
+    func requestOrdinaryBakeViewer(_ context: Context, selector: NativeOrdinaryBakeSelector,
+                                   lifetime: NativeOrdinaryBakeLifetime,
+                                   operation: NativeOrdinaryBakeWire.ViewerOperation) throws -> NativeOrdinaryBakeWire.Reply {
+        let identifier = try operation.identifier(for: selector)
+        do {
+            return try beginOrdinaryBakeLine(operation.command, context: context, selector: selector, lifetime: lifetime,
+                                            fields: ["static_viewer_id": identifier])
+        } catch {
+            guard let line = ordinaryBakeLine, line.activeId == context.activeId,
+                  line.selectionToken == context.selectionToken, line.selector == selector,
+                  line.command == operation.command, line.viewerIdentifier == identifier, line.lifetime === lifetime else { throw error }
+            while !line.damaged, line.written == line.data.count, ContinuousClock.now < lifetime.drainCutoff {
+                do { return try finishOrdinaryBakeLine(line) }
+                catch {
+                    guard ordinaryBakeLine === line, !line.damaged else { throw error }
+                }
+            }
+            throw BridgeFailure("NATIVE_STATIC_STOP_PENDING")
+        }
+    }
+
     /// The caller must positively rejoin the original ready Session and operation before continuing a held line.
     /// No payload is accepted here: a continuation can only finish the exact original bytes and receive their reply.
     func continueOrdinaryBakeLine(_ context: Context, selector: NativeOrdinaryBakeSelector,
@@ -714,7 +740,7 @@ extension NativeBridge {
         fields["selection_token"] = context.selectionToken
         let next = sequence + 1
         let data = try NativeOrdinaryBakeWire.line(command: command, id: next, fields: fields)
-        let line = OrdinaryBakeLine(id: next, command: command, context: context, selector: selector, lifetime: lifetime, data: data)
+        let line = OrdinaryBakeLine(id: next, command: command, context: context, selector: selector, lifetime: lifetime, viewerIdentifier: fields["static_viewer_id"] as? String, data: data)
         sequence = next
         ordinaryBakeLine = line
         return try finishOrdinaryBakeLine(line)
@@ -756,10 +782,18 @@ extension NativeBridge {
             guard let result = reply["result"] as? [String: Any] else { throw NativeOrdinaryBakeWire.protocolFailure }
             let bytes = try JSONSerialization.data(withJSONObject: result)
             let typed: NativeOrdinaryBakeWire.Reply
-            if line.command == "static_export_bake_capture" {
+            switch line.command {
+            case "static_export_bake_capture":
                 let value = try JSONDecoder().decode(DocumentValue.self, from: bytes)
                 typed = .capture(try NativeOrdinaryBakeWire.CaptureReply(value, selector: line.selector))
-            } else {
+            case "static_viewer_open":
+                let value = try JSONDecoder().decode(DocumentValue.self, from: bytes)
+                typed = .viewerOpened(try NativeOrdinaryBakeWire.viewerEntry(value, data: bytes))
+            case "static_viewer_close":
+                let value = try JSONDecoder().decode(DocumentValue.self, from: bytes)
+                try NativeOrdinaryBakeWire.verifyViewerClose(value)
+                typed = .viewerClosed
+            default:
                 typed = .status(try NativeOrdinaryBakeWire.StatusReply(bytes, selector: line.selector))
             }
             guard ContinuousClock.now < line.lifetime.drainCutoff else { throw BridgeFailure("NATIVE_TIMEOUT") }
