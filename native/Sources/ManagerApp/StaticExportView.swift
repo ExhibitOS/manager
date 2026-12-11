@@ -66,8 +66,15 @@ final class StaticExportModel: ObservableObject {
     private var closingViewer = false
     @Published private var draining = false
     @Published private var ordinaryBakeOwner: NativeOrdinaryBakeRun?
-    @Published private(set) var ordinaryBakeReceipt: NativeStaticExportReceipt?
+    @Published private var ordinaryBakeResult: (run: NativeOrdinaryBakeRun, receipt: NativeStaticExportReceipt)?
+    @Published private(set) var baking = false
+    @Published private(set) var cancellingBake = false
+    private var ordinaryBakeTask: Task<NativeOrdinaryBakeRun.Disposition, Error>?
     var retainsOrdinaryBake: Bool { ordinaryBakeOwner != nil }
+    var ordinaryBakeReceipt: NativeStaticExportReceipt? {
+        guard let result = ordinaryBakeResult, result.run.completedResultIsCurrent else { return nil }
+        return result.receipt
+    }
     @Published private var pendingStart: StartAttempt?
     private var exportBinding: ExportBinding?
     private var nativeStartInFlight = false
@@ -76,7 +83,7 @@ final class StaticExportModel: ObservableObject {
     var exportStatusUnconfirmed: Bool { (pendingStart != nil && !starting) || status?.hasUnconfirmedCommit == true }
     var hasUnsettledExport: Bool {
         starting || running || pendingStart != nil || status?.hasUnconfirmedCommit == true || cancellingExport || draining
-            || retainsOrdinaryBake
+            || retainsOrdinaryBake || cancellingBake
     }
     var settledStatus: NativeStaticExportStatus? {
         guard !hasUnsettledExport, let binding = exportBinding, isCurrent(binding) else { return nil }
@@ -192,7 +199,19 @@ final class StaticExportModel: ObservableObject {
     }
     func chooseAndExport(_ completed: NativePublicationCompleted, owner: StaticExportOwner, privateEditor: Bool = false,
                          isCurrent: () -> Bool, inspectBudget: (() async throws -> DocumentValue)? = nil) async {
-        guard canChooseExport, isCurrent() else { return }
+        guard canChooseExport, isCurrent(),
+              let output = await chooseOutput(privateEditor: privateEditor), isCurrent() else { return }
+        await export(completed.publication, to: output, owner: owner, privateEditor: privateEditor,
+                     isCurrent: isCurrent, inspectBudget: inspectBudget)
+    }
+
+    func chooseAndBake(isCurrent: () -> Bool, start: (URL) async -> Void) async {
+        guard canChooseExport, isCurrent(),
+              let output = await chooseOutput(privateEditor: false), isCurrent() else { return }
+        await start(output)
+    }
+
+    private func chooseOutput(privateEditor: Bool) async -> URL? {
         let generation = exportGeneration
         choosing = true; failure = nil; notice = ""
         defer { choosing = false }
@@ -201,14 +220,15 @@ final class StaticExportModel: ObservableObject {
         panel.message = "선택한 위치에 새 전시 폴더를 만듭니다. 기존 파일은 그대로 보관됩니다."
         panel.prompt = "이 위치에 저장"
         panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.allowsMultipleSelection = false; panel.canCreateDirectories = true
-        guard let window = NSApp.keyWindow ?? NSApp.windows.first(where: { $0.identifier?.rawValue == "manager" }) else { failure = BridgeFailure("NATIVE_STATIC_OUTPUT_INVALID"); return }
+        guard let window = NSApp.keyWindow ?? NSApp.windows.first(where: { $0.identifier?.rawValue == "manager" }) else {
+            failure = BridgeFailure("NATIVE_STATIC_OUTPUT_INVALID")
+            return nil
+        }
         let answer = await withCheckedContinuation { continuation in panel.beginSheetModal(for: window) { continuation.resume(returning: $0) } }
-        guard answer == .OK, let parent = panel.url else { notice = "저장을 취소했습니다."; return }
-        guard generation == exportGeneration, !Task.isCancelled else { return }
+        guard answer == .OK, let parent = panel.url else { notice = "저장을 취소했습니다."; return nil }
+        guard generation == exportGeneration, !Task.isCancelled else { return nil }
         let prefix = privateEditor ? "ExhibitOS-개인사본-" : "ExhibitOS-전시-"
-        let output = parent.resolvingSymlinksInPath().appendingPathComponent(prefix + String(UUID().uuidString.lowercased().prefix(8)), isDirectory: true)
-        await export(completed.publication, to: output, owner: owner, privateEditor: privateEditor,
-                     isCurrent: isCurrent, inspectBudget: inspectBudget)
+        return parent.resolvingSymlinksInPath().appendingPathComponent(prefix + String(UUID().uuidString.lowercased().prefix(8)), isDirectory: true)
     }
 
     func export(_ publication: NativePublication, to output: URL, owner: StaticExportOwner, privateEditor: Bool,
@@ -237,6 +257,7 @@ final class StaticExportModel: ObservableObject {
         let attempt = StartAttempt(connection: connectionGeneration, runtimeGeneration: runtimeGeneration,
                                    owner: owner, publication: publication,
                                    output: output, privateEditor: privateEditor)
+        ordinaryBakeResult = nil
         pendingStart = attempt
         defer { nativeStartInFlight = false }
         do {
@@ -323,33 +344,48 @@ final class StaticExportModel: ObservableObject {
     func performOrdinaryBake(_ run: NativeOrdinaryBakeRun) async {
         guard canChooseExport, ordinaryBakeOwner == nil else { return }
         ordinaryBakeOwner = run
-        ordinaryBakeReceipt = nil
+        ordinaryBakeResult = nil
         status = nil
         exportBinding = nil
         failure = nil
+        notice = ""
+        baking = true
+        let task = Task { try await run.perform() }
+        ordinaryBakeTask = task
         do {
-            switch try await run.perform() {
-            case .notAllocated, .cancelled: break
-            case .completed(let receipt): ordinaryBakeReceipt = receipt
-            }
+            recordBakeDisposition(try await task.value, run: run)
+        } catch {
+            if !cancellingBake { failure = error as? BridgeFailure ?? BridgeFailure("NATIVE_STATIC_STOP_PENDING") }
+        }
+        baking = false
+        ordinaryBakeTask = nil
+        if !run.holdsOriginalOwner { ordinaryBakeOwner = nil }
+    }
+
+    func cancelHeldOrdinaryBake() async {
+        guard let run = ordinaryBakeOwner, !cancellingBake else { return }
+        cancellingBake = true
+        defer { cancellingBake = false }
+        if let task = ordinaryBakeTask {
+            task.cancel()
+            _ = await task.result
+        }
+        guard ordinaryBakeOwner === run, run.holdsOriginalOwner else { return }
+        do {
+            recordBakeDisposition(try await run.cancelAfterLocalRetirement(), run: run)
+            failure = nil
         } catch {
             failure = error as? BridgeFailure ?? BridgeFailure("NATIVE_STATIC_STOP_PENDING")
         }
         if !run.holdsOriginalOwner { ordinaryBakeOwner = nil }
     }
 
-    func cancelHeldOrdinaryBake() async {
-        guard let run = ordinaryBakeOwner else { return }
-        do {
-            switch try await run.cancelAfterLocalRetirement() {
-            case .notAllocated, .cancelled: break
-            case .completed(let receipt): ordinaryBakeReceipt = receipt
-            }
-            failure = nil
-        } catch {
-            failure = error as? BridgeFailure ?? BridgeFailure("NATIVE_STATIC_STOP_PENDING")
+    private func recordBakeDisposition(_ disposition: NativeOrdinaryBakeRun.Disposition, run: NativeOrdinaryBakeRun) {
+        switch disposition {
+        case .notAllocated: notice = "그림자 베이크 작업이 시작되지 않았습니다."
+        case .cancelled: notice = "그림자 베이크를 중단했습니다."
+        case .completed(let receipt): ordinaryBakeResult = (run, receipt)
         }
-        if !run.holdsOriginalOwner { ordinaryBakeOwner = nil }
     }
 
     func invalidateOrdinaryBake() {
@@ -414,6 +450,7 @@ struct NativeStaticExportView: View {
     let completed: NativePublicationCompleted?
     let owner: StaticExportOwner?
     let ready: Bool
+    let bake: ((NativePublicationCompleted, StaticExportOwner, URL) async -> Void)?
     let inspectBudget: (NativePublicationCompleted) async throws -> DocumentValue
     let isCurrent: (NativePublicationCompleted, StaticExportOwner) -> Bool
     var body: some View {
@@ -432,6 +469,15 @@ struct NativeStaticExportView: View {
                                                     inspectBudget: { try await inspectBudget(completed) })
                     }
                 }.disabled(!ready || !model.canChooseExport)
+                if let bake {
+                    Button("그림자를 베이크하여 저장…") {
+                        Task {
+                            await model.chooseAndBake(isCurrent: { isCurrent(completed, owner) }) { output in
+                                await bake(completed, owner, output)
+                            }
+                        }
+                    }.disabled(!ready || !model.canChooseExport)
+                }
                 Button("개인 사본 편집을 포함해 저장…") {
                     Task { await model.chooseAndExport(completed, owner: owner, privateEditor: true, isCurrent: { isCurrent(completed, owner) }) }
                 }
@@ -443,6 +489,17 @@ struct NativeStaticExportView: View {
                 if model.failure == nil { ProgressView("전시 파일을 저장하고 확인하고 있습니다…") }
                 Button("파일 저장 중단") { Task { await model.cancelExport() } }
                     .disabled(model.cancellingExport)
+            }
+            if model.retainsOrdinaryBake {
+                if model.baking && !model.cancellingBake { ProgressView("그림자를 베이크하고 있습니다…") }
+                if model.cancellingBake { ProgressView("그림자 베이크의 중단을 확인하고 있습니다…") }
+                Button("그림자 베이크 중단") { Task { await model.cancelHeldOrdinaryBake() } }
+                    .disabled(model.cancellingBake)
+            }
+            if let receipt = model.ordinaryBakeReceipt {
+                Label("그림자를 베이크한 전시 파일 저장 완료", systemImage: "checkmark.circle")
+                Text("파일 \(receipt.files)개 · \(ByteCountFormatter.string(fromByteCount: Int64(receipt.bytes), countStyle: .file))")
+                Text(receipt.output).textSelection(.enabled)
             }
             if let value = model.settledStatus {
                 if value.state == "completed", let receipt = value.receipt, value.hasMatchingReceipt(receipt) {

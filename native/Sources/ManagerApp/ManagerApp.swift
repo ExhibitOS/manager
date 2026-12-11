@@ -518,12 +518,19 @@ final class ManagerModel: ObservableObject {
             closePreview: { try await bridge.closeStaticViewer(context, viewerId: $0) })
         await hosting.connect(read: { try await bridge.hostingStatus(context) }, inspect: { try await bridge.hostingReview(context) }, accounts: { token in try await bridge.hostingAccounts(context, token: token) }, deploy: { token, account, review, rights, cost in try await bridge.deployStatic(context, token: token, accountId: account, review: review, rightsConfirmed: rights, costConfirmed: cost) }, reconcile: { token in try await bridge.reconcileHosting(context, token: token) }, cancel: { try await bridge.cancelHosting(context) })
     }
-    func bakeCurrentStaticPublication(to output: URL, cutoff: ContinuousClock.Instant) async {
+    var offersOrdinaryBake: Bool {
+        guard let native, native.supportsOrdinaryBake, let authoring = retainedAuthoring, !authoring.selectedOex else { return false }
+        return authoring.matches(context: context, status: native)
+    }
+
+    func bakeCurrentStaticPublication(_ expected: NativePublicationCompleted, owner expectedOwner: StaticExportOwner,
+                                      to output: URL, cutoff: ContinuousClock.Instant) async {
         guard let bridge, let context, let native, native.supportsOrdinaryBake,
               let authoring = retainedAuthoring, !authoring.selectedOex,
               authoring.matches(context: context, status: native), let document = exhibitions.state,
-              let completed = publication.state?.completed, publication.completedMatches(completed, source: exhibitions),
-              let owner = publication.staticExportOwner(source: exhibitions), staticExport.canChooseExport,
+              let completed = publication.state?.completed, completed == expected,
+              publication.completedMatches(completed, source: exhibitions),
+              let owner = publication.staticExportOwner(source: exhibitions), owner == expectedOwner, staticExport.canChooseExport,
               !publication.busy, !busy, !quitting, !pollingStatus, !connectedAuthoringRequestInFlight,
               !presentationPending, !hosting.busy, !hosting.running else { return }
         let retainedGeneration = retainedAuthoringGeneration
@@ -939,6 +946,12 @@ struct ManagerView: View {
     @ScaledMetric(relativeTo: .body) private var bodySize = 13.0
     @ScaledMetric(relativeTo: .title2) private var headingSize = 24.0
     private var scale: CGFloat { CGFloat(model.presentation?.textScale ?? 100) / 100 }
+    private func bakeStaticPublication(_ completed: NativePublicationCompleted, _ owner: StaticExportOwner,
+                                       _ output: URL) async {
+        let cutoff = ContinuousClock.now.advanced(by: .seconds(720))
+        await model.bakeCurrentStaticPublication(completed, owner: owner, to: output, cutoff: cutoff)
+    }
+
     var body: some View {
         NavigationSplitView(columnVisibility: $navigationVisibility) {
             List(selection: Binding<Step?>(get: { model.presentation?.step }, set: { step in
@@ -1088,7 +1101,10 @@ struct ManagerView: View {
         case .select, .preview:
             EmptyView() // The same mounted workbench above owns both purposes.
         case .publish:
-            NativePublicationView(model: model.publication, source: model.exhibitions, staticExport: model.staticExport, hosting: model.hosting, ready: model.ready, mode: model.presentation?.mode ?? .beginner, preview: { model.change(step: .preview) }, connect: { await model.connectPersonalAuthoring() })
+            NativePublicationView(model: model.publication, source: model.exhibitions, staticExport: model.staticExport,
+                                  hosting: model.hosting, ready: model.ready, mode: model.presentation?.mode ?? .beginner,
+                                  bake: model.offersOrdinaryBake ? bakeStaticPublication : nil,
+                                  preview: { model.change(step: .preview) }, connect: { await model.connectPersonalAuthoring() })
         }
         if !model.jobs.isEmpty {
             GroupBox("작업 기록") {

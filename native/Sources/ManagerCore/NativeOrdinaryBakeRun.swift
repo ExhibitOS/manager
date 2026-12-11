@@ -12,6 +12,7 @@ struct NativeOrdinaryBakeObserverRetirement {
     }
 
     var hasReturned: Bool { phase == .returned }
+    var awaitsReturn: Bool { phase == .requested }
 
     mutating func begin() throws -> Bool {
         switch phase {
@@ -51,7 +52,7 @@ public final class NativeOrdinaryBakeRun {
         }
     }
 
-    private enum CaptureReturn {
+    private enum CaptureReturn: Equatable {
         case observerRetired(base: String)
         case rasterCredit(base: String, index: Int, offset: Int)
         case captureReturned(base: String)
@@ -88,6 +89,7 @@ public final class NativeOrdinaryBakeRun {
     private var working = false
     private var cancellationSpent = false
     private var returned = false
+    private var completed = false
     private var jobId: UUID?
     private var originalOffer: NativeOrdinaryBakeWire.ObserverOffer?
     private var observerRetirement: NativeOrdinaryBakeObserverRetirement?
@@ -95,6 +97,7 @@ public final class NativeOrdinaryBakeRun {
     private var roster: [Raster] = []
     private var rasterCredit: NativeOrdinaryBakeWire.CaptureReply?
     private var pendingCaptureReturn: CaptureReturn?
+    private var captureMutationAcknowledgedPending = false
     private var outstandingChunk: (index: Int, offset: Int, end: Int)?
 
     public init(bridge: NativeBridge, context: Context, runtime: NativeHostStatus, document: NativeDocumentState,
@@ -134,6 +137,7 @@ public final class NativeOrdinaryBakeRun {
     }
 
     public var holdsOriginalOwner: Bool { spent && !returned }
+    public var completedResultIsCurrent: Bool { completed && current() }
 
     public func invalidate() {
         lifetime.invalidate()
@@ -233,6 +237,7 @@ public final class NativeOrdinaryBakeRun {
         roster.removeAll()
         originalOffer = nil
         observerRetirement = nil
+        if case .completed = disposition { completed = true }
         returned = true
         return disposition
     }
@@ -245,6 +250,10 @@ public final class NativeOrdinaryBakeRun {
 
     private func requireCurrent() throws {
         try Task.checkCancellation()
+        try requireOwnedScope()
+    }
+
+    private func requireOwnedScope() throws {
         guard current(), lifetime.isCurrent, ContinuousClock.now < lifetime.writeCutoff else {
             lifetime.invalidate()
             throw Self.held
@@ -262,7 +271,9 @@ public final class NativeOrdinaryBakeRun {
         try requireCurrent()
         let reply = try await bridge.exchangeOrdinaryBakeCapture(context, selector: selector, lifetime: lifetime,
                                                                  capture: operation)
-        try requireCurrent()
+        // Preserve the fact of a correlated reply even if the user's Cancel
+        // stopped the task during its original read. No new send is admitted.
+        try requireOwnedScope()
         return reply
     }
 
@@ -270,11 +281,19 @@ public final class NativeOrdinaryBakeRun {
                                expecting expected: CaptureReturn) async throws -> NativeOrdinaryBakeWire.CaptureReply {
         guard pendingCaptureReturn == nil else { throw Self.held }
         pendingCaptureReturn = expected
-        var reply = try await capture(operation)
+        let reply = try await capture(operation)
+        return try joinCaptureReturn(reply, expecting: expected)
+    }
+
+    private func joinCaptureReturn(_ original: NativeOrdinaryBakeWire.CaptureReply,
+                                   expecting expected: CaptureReturn) async throws -> NativeOrdinaryBakeWire.CaptureReply {
+        var reply = original
         while case .pending = reply {
+            captureMutationAcknowledgedPending = true
             try await Task.sleep(for: .milliseconds(200))
             reply = try await capture(.offer)
         }
+        captureMutationAcknowledgedPending = false
         guard expected.accepts(reply) else { throw Self.held }
         pendingCaptureReturn = nil
         return reply
@@ -284,13 +303,18 @@ public final class NativeOrdinaryBakeRun {
         guard let offer = originalOffer else { return }
         guard localView == nil, var retirement = observerRetirement,
               retirement.baseManifestSHA256 == offer.baseManifestSHA256 else { throw Self.held }
-        guard try retirement.begin() else { return }
-        observerRetirement = retirement
-
         let base = offer.baseManifestSHA256
-        guard case .observerRetired(let returned) = try await mutateCapture(
-            .retireObserver(baseManifestSHA256: base), expecting: .observerRetired(base: base)
-        ) else { throw Self.held }
+        let expected = CaptureReturn.observerRetired(base: base)
+        let reply: NativeOrdinaryBakeWire.CaptureReply
+        if retirement.awaitsReturn {
+            guard captureMutationAcknowledgedPending, pendingCaptureReturn == expected else { throw Self.held }
+            reply = try await joinCaptureReturn(try await capture(.offer), expecting: expected)
+        } else {
+            guard try retirement.begin() else { return }
+            observerRetirement = retirement
+            reply = try await mutateCapture(.retireObserver(baseManifestSHA256: base), expecting: expected)
+        }
+        guard case .observerRetired(let returned) = reply else { throw Self.held }
         try retirement.accept(base: returned)
         observerRetirement = retirement
     }
