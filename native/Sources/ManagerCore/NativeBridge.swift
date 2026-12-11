@@ -189,6 +189,7 @@ public actor NativeBridge {
     private let selectedOEXFormatValidation: (version: String, runtime: URL)?
     private var sequence: UInt64 = 0
     private var buffered = Data()
+    private var ordinaryBakeLine: OrdinaryBakeLine?
     #if DEBUG
     private static let startupLog = Logger(subsystem: "org.exhibitos.manager.validation", category: "native-startup")
     private static let startupRPCs: Set<String> = [
@@ -278,6 +279,7 @@ public actor NativeBridge {
     /// EOF requests owned shutdown; wait for the helper to release its profile
     /// before another native presentation reopens that same workspace.
     public func close() throws {
+        guard ordinaryBakeLine == nil else { throw BridgeFailure("NATIVE_STATIC_STOP_PENDING") }
         try input.close()
         process.waitUntilExit()
         try output.close()
@@ -503,6 +505,7 @@ public actor NativeBridge {
     }
 
     private func request<T: Decodable>(_ command: String, fields: [String: Any] = [:]) throws -> T {
+        guard ordinaryBakeLine == nil else { throw BridgeFailure("NATIVE_STATIC_STOP_PENDING") }
         guard process.isRunning else { throw BridgeFailure("NATIVE_HELPER_EXITED") }
         try Task.checkCancellation()
         sequence += 1
@@ -576,5 +579,204 @@ public actor NativeBridge {
         }
         #endif
         return decoded
+    }
+}
+
+extension NativeBridge {
+    private final class OrdinaryBakeLine {
+        let id: UInt64
+        let command: String
+        let selectionToken: String
+        let activeId: String
+        let selector: NativeOrdinaryBakeSelector
+        var data: Data
+        var written = 0
+        var damaged = false
+
+        init(id: UInt64, command: String, context: Context, selector: NativeOrdinaryBakeSelector, data: Data) {
+            self.id = id
+            self.command = command
+            selectionToken = context.selectionToken
+            activeId = context.activeId
+            self.selector = selector
+            self.data = data
+        }
+
+        func erase() {
+            data.resetBytes(in: data.startIndex..<data.endIndex)
+        }
+    }
+
+    func startOrdinaryBake(_ context: Context, selector: NativeOrdinaryBakeSelector, publicationId: String,
+                           output: URL, outputParentIdentity: (device: dev_t, inode: ino_t),
+                           savedHead: DocumentValue) throws -> DocumentValue {
+        guard selector.jobId == nil, NativeOrdinaryBakeSelector.isCanonicalID(publicationId), output.isFileURL,
+              output.path.hasPrefix("/"), outputParentIdentity.inode != 0,
+              case .object(let head) = savedHead,
+              Set(head.keys) == ["exhibitionId", "etag", "revision", "editVersion", "requestId", "revisionSha256"]
+        else { throw NativeOrdinaryBakeWire.protocolFailure }
+        let export: [String: Any] = [
+            "publicationId": publicationId, "output": output.path, "privateEditor": false,
+            "savedHead": try NativeOrdinaryBakeWire.json(savedHead),
+            "outputParentIdentity": ["device": UInt64(bitPattern: Int64(outputParentIdentity.device)),
+                                     "inode": UInt64(outputParentIdentity.inode)],
+            "ordinaryBake": try NativeOrdinaryBakeWire.json(selector),
+        ]
+        return try beginOrdinaryBakeLine("static_export", context: context, selector: selector, fields: ["export": export])
+    }
+
+    func ordinaryBakeStatus(_ context: Context, selector: NativeOrdinaryBakeSelector) throws -> DocumentValue {
+        try beginOrdinaryBakeSelectorLine("static_export_status", context: context, selector: selector)
+    }
+
+    func cancelOrdinaryBake(_ context: Context, selector: NativeOrdinaryBakeSelector) throws -> DocumentValue {
+        guard selector.jobId != nil else { throw NativeOrdinaryBakeWire.protocolFailure }
+        return try beginOrdinaryBakeSelectorLine("static_export_cancel", context: context, selector: selector)
+    }
+
+    func exchangeOrdinaryBakeCapture(_ context: Context, selector: NativeOrdinaryBakeSelector,
+                                     capture: NativeOrdinaryBakeWire.Capture) throws -> DocumentValue {
+        guard selector.jobId != nil else { throw NativeOrdinaryBakeWire.protocolFailure }
+        return try beginOrdinaryBakeSelectorLine("static_export_bake_capture", context: context, selector: selector,
+                                                 fields: ["capture": try capture.fields()])
+    }
+
+    /// The caller must positively rejoin the original ready Session and operation before continuing a held line.
+    /// No payload is accepted here: a continuation can only finish the exact original bytes and receive their reply.
+    func continueOrdinaryBakeLine(_ context: Context, selector: NativeOrdinaryBakeSelector,
+                                  command: String) throws -> DocumentValue {
+        guard let line = ordinaryBakeLine, line.activeId == context.activeId, line.selectionToken == context.selectionToken,
+              line.command == command, line.selector == selector, !line.damaged else {
+            throw BridgeFailure("NATIVE_STATIC_STOP_PENDING")
+        }
+        return try finishOrdinaryBakeLine(line)
+    }
+
+    private func beginOrdinaryBakeSelectorLine(_ command: String, context: Context, selector: NativeOrdinaryBakeSelector,
+                                                fields: [String: Any] = [:]) throws -> DocumentValue {
+        var fields = fields
+        fields["ordinaryBake"] = try NativeOrdinaryBakeWire.json(selector)
+        return try beginOrdinaryBakeLine(command, context: context, selector: selector, fields: fields)
+    }
+
+    private func beginOrdinaryBakeLine(_ command: String, context: Context, selector: NativeOrdinaryBakeSelector,
+                                       fields: [String: Any]) throws -> DocumentValue {
+        guard ordinaryBakeLine == nil else { throw BridgeFailure("NATIVE_STATIC_STOP_PENDING") }
+        guard selector.valid, buffered.isEmpty, sequence < UInt64.max else { throw NativeOrdinaryBakeWire.protocolFailure }
+        guard process.isRunning else { throw BridgeFailure("NATIVE_HELPER_EXITED") }
+        try Task.checkCancellation()
+        var fields = fields
+        fields["selection_token"] = context.selectionToken
+        let next = sequence + 1
+        let data = try NativeOrdinaryBakeWire.line(command: command, id: next, fields: fields)
+        let line = OrdinaryBakeLine(id: next, command: command, context: context, selector: selector, data: data)
+        sequence = next
+        ordinaryBakeLine = line
+        return try finishOrdinaryBakeLine(line)
+    }
+
+    private func finishOrdinaryBakeLine(_ line: OrdinaryBakeLine) throws -> DocumentValue {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        let reply: [String: Any]
+        do {
+            guard process.isRunning else {
+                line.damaged = true
+                throw BridgeFailure("NATIVE_HELPER_EXITED")
+            }
+            if line.written < line.data.count {
+                try Task.checkCancellation()
+                try writeOrdinaryBakeSuffix(line, until: deadline)
+            }
+            guard !line.damaged else { throw NativeOrdinaryBakeWire.protocolFailure }
+            reply = try readOrdinaryBakeReply(line, until: deadline)
+        } catch {
+            if line.written == 0, !line.damaged {
+                sequence -= 1
+                ordinaryBakeLine = nil
+                line.erase()
+                throw error
+            }
+            throw BridgeFailure("NATIVE_STATIC_STOP_PENDING")
+        }
+
+        ordinaryBakeLine = nil
+        line.erase()
+        if let error = reply["error"] as? [String: Any], let code = error["code"] as? String {
+            throw BridgeFailure(code)
+        }
+        guard let result = reply["result"] else { throw NativeOrdinaryBakeWire.protocolFailure }
+        let bytes = try JSONSerialization.data(withJSONObject: result, options: .fragmentsAllowed)
+        return try JSONDecoder().decode(DocumentValue.self, from: bytes)
+    }
+
+    private func writeOrdinaryBakeSuffix(_ line: OrdinaryBakeLine, until deadline: ContinuousClock.Instant) throws {
+        let fd = input.fileDescriptor
+        let flags = fcntl(fd, F_GETFL)
+        let noSignal = fcntl(fd, F_GETNOSIGPIPE)
+        guard flags >= 0, noSignal >= 0, fcntl(fd, F_SETNOSIGPIPE, 1) == 0 else {
+            throw NativeOrdinaryBakeWire.protocolFailure
+        }
+        defer {
+            let restoredFlags = fcntl(fd, F_SETFL, flags)
+            let restoredSignal = fcntl(fd, F_SETNOSIGPIPE, noSignal)
+            if restoredFlags != 0 || restoredSignal != 0 { line.damaged = true }
+        }
+        guard fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else { throw NativeOrdinaryBakeWire.protocolFailure }
+        while line.written < line.data.count {
+            try waitForOrdinaryBakePipe(fd, events: Int16(POLLOUT), line: line, until: deadline)
+            let offset = line.written
+            let count = line.data.withUnsafeBytes { bytes -> Int in
+                guard let start = bytes.baseAddress else { return 0 }
+                return Darwin.write(fd, start.advanced(by: offset), bytes.count - offset)
+            }
+            if count < 0 && (errno == EINTR || errno == EAGAIN) { continue }
+            guard count > 0 else {
+                line.damaged = true
+                throw NativeOrdinaryBakeWire.protocolFailure
+            }
+            line.written += count
+        }
+    }
+
+    private func readOrdinaryBakeReply(_ line: OrdinaryBakeLine,
+                                       until deadline: ContinuousClock.Instant) throws -> [String: Any] {
+        while !buffered.contains(10) {
+            try waitForOrdinaryBakePipe(output.fileDescriptor, events: Int16(POLLIN), line: line, until: deadline)
+            var bytes = [UInt8](repeating: 0, count: 4096)
+            let count = Darwin.read(output.fileDescriptor, &bytes, bytes.count)
+            if count < 0 && errno == EINTR { continue }
+            guard count > 0, buffered.count <= NativeOrdinaryBakeWire.lineLimit - count else {
+                line.damaged = true
+                throw NativeOrdinaryBakeWire.protocolFailure
+            }
+            buffered.append(contentsOf: bytes.prefix(count))
+        }
+        guard !line.damaged, buffered.last == 10, buffered.firstIndex(of: 10) == buffered.index(before: buffered.endIndex),
+              let reply = (try? JSONSerialization.jsonObject(with: buffered.dropLast())) as? [String: Any],
+              (reply["version"] as? Int) == 1, (reply["id"] as? UInt64) == line.id,
+              Set(reply.keys) == ["version", "id", "result"]
+                || (Set(reply.keys) == ["version", "id", "error"]
+                    && (reply["error"] as? [String: String]).map({ Set($0.keys) == ["code"] }) == true)
+        else {
+            line.damaged = true
+            throw NativeOrdinaryBakeWire.protocolFailure
+        }
+        buffered.resetBytes(in: buffered.startIndex..<buffered.endIndex)
+        buffered.removeAll(keepingCapacity: true)
+        return reply
+    }
+
+    private func waitForOrdinaryBakePipe(_ fd: Int32, events: Int16, line: OrdinaryBakeLine,
+                                         until deadline: ContinuousClock.Instant) throws {
+        while ContinuousClock.now < deadline {
+            var descriptor = pollfd(fd: fd, events: events, revents: 0)
+            let ready = Darwin.poll(&descriptor, 1, 25)
+            if ready < 0 && errno == EINTR { continue }
+            if ready > 0 && descriptor.revents & events != 0 { return }
+            if ready == 0 { continue }
+            line.damaged = true
+            throw NativeOrdinaryBakeWire.protocolFailure
+        }
+        throw BridgeFailure("NATIVE_TIMEOUT")
     }
 }
