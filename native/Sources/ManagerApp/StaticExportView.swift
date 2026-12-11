@@ -3,8 +3,32 @@ import SwiftUI
 import AppKit
 import ManagerCore
 
+struct StaticExportOwner: Equatable {
+    let workspaceId: String
+    let tenantId: String
+    let principalId: String
+
+    func matches(_ status: NativeStaticExportStatus) -> Bool {
+        workspaceId == status.workspaceId && tenantId == status.tenantId && principalId == status.principalId
+    }
+}
+
 @MainActor
 final class StaticExportModel: ObservableObject {
+    private struct StartAttempt {
+        let id = UUID()
+        let connection: UUID
+        let runtimeGeneration: String
+        let owner: StaticExportOwner
+        let publication: NativePublication
+        let output: URL
+        let privateEditor: Bool
+
+        func matches(_ status: NativeStaticExportStatus) -> Bool {
+            owner.matches(status) && status.matchesRequest(publication, output: output, privateEditor: privateEditor)
+        }
+    }
+
     @Published private(set) var status: NativeStaticExportStatus?
     @Published private(set) var choosing = false
     @Published private(set) var failure: BridgeFailure?
@@ -14,6 +38,7 @@ final class StaticExportModel: ObservableObject {
     @Published private(set) var openingViewer = false
     @Published var viewer: NativeStaticViewerEntry?
     private var exportGeneration = UUID()
+    private var connectionGeneration = UUID()
     private var viewerGeneration = UUID()
     @Published private var budgetInspection: (publication: NativePublication, report: DocumentValue?)?
 
@@ -23,6 +48,8 @@ final class StaticExportModel: ObservableObject {
     }
     var running: Bool { status?.running == true }
     private var read: (() async throws -> NativeStaticExportStatus?)?
+    private var currentRuntimeGeneration: (() -> String?)?
+    private var mayStart: (() -> Bool)?
     private var start: ((String, URL, Bool) async throws -> NativeStaticExportStatus)?
     private var cancel: (() async throws -> NativeStaticExportStatus?)?
     private var openPreview: ((String) async throws -> NativeStaticViewerEntry)?
@@ -30,29 +57,43 @@ final class StaticExportModel: ObservableObject {
     @Published private var viewerReservation: (id: String, close: (String) async throws -> Void)?
     private var closingViewer = false
     @Published private var draining = false
-    @Published private var startNeedsReadback = false
+    @Published private var pendingStart: StartAttempt?
+    private var nativeStartInFlight = false
     @Published private(set) var readingExportStatus = false
     @Published private(set) var cancellingExport = false
-    var exportStatusUnconfirmed: Bool { startNeedsReadback && !starting }
-    var hasUnsettledExport: Bool { starting || running || startNeedsReadback || cancellingExport || draining }
-    var canOpenViewer: Bool { openPreview != nil && !draining && !openingViewer && viewerReservation == nil }
+    var exportStatusUnconfirmed: Bool { pendingStart != nil && !starting }
+    var hasUnsettledExport: Bool { starting || running || pendingStart != nil || cancellingExport || draining }
+    var completedReceiptForHosting: NativeStaticExportReceipt? {
+        guard !hasUnsettledExport, let status, status.privateEditor != true,
+              let receipt = status.receipt, status.hasMatchingReceipt(receipt) else { return nil }
+        return receipt
+    }
+    var canOpenViewer: Bool { openPreview != nil && !hasUnsettledExport && !openingViewer && viewerReservation == nil }
     var canChooseExport: Bool { start != nil && !choosing && !hasUnsettledExport && !readingExportStatus }
     var viewerClosePending: Bool { viewer == nil && viewerReservation != nil }
     private var poll: Task<Void, Never>?
-    func connect(read: @escaping () async throws -> NativeStaticExportStatus?, start: @escaping (String, URL, Bool) async throws -> NativeStaticExportStatus, cancel: @escaping () async throws -> NativeStaticExportStatus?,
+    func connect(runtimeGeneration: @escaping () -> String?,
+                 mayStart: @escaping () -> Bool,
+                 read: @escaping () async throws -> NativeStaticExportStatus?, start: @escaping (String, URL, Bool) async throws -> NativeStaticExportStatus, cancel: @escaping () async throws -> NativeStaticExportStatus?,
                  openPreview: @escaping (String) async throws -> NativeStaticViewerEntry, closePreview: @escaping (String) async throws -> Void) async {
-        guard !draining, !starting, !readingExportStatus else { return }
+        guard !hasUnsettledExport, !readingExportStatus, !openingViewer, !closingViewer else { return }
+        let connection = connectionGeneration
         await closeViewer()
-        guard !draining, !starting, !readingExportStatus, viewerReservation == nil else { return }
+        guard connection == connectionGeneration, !hasUnsettledExport, !readingExportStatus,
+              !openingViewer, !closingViewer, viewerReservation == nil else { return }
+        connectionGeneration = UUID()
         exportGeneration = UUID()
         budgetInspection = nil
+        currentRuntimeGeneration = runtimeGeneration
+        self.mayStart = mayStart
         self.read = read; self.start = start; self.cancel = cancel
         self.openPreview = openPreview; self.closePreview = closePreview
         await readExportStatus()
     }
     func showViewer(_ completed: NativeStaticExportStatus) async {
         guard canOpenViewer, status?.jobId == completed.jobId, completed.state == "completed",
-              let receipt = completed.receipt, let openPreview, let closePreview else { return }
+              let receipt = completed.receipt, completed.hasMatchingReceipt(receipt),
+              let openPreview, let closePreview else { return }
         let generation = viewerGeneration
         openingViewer = true; failure = nil
         defer { openingViewer = false }
@@ -106,7 +147,7 @@ final class StaticExportModel: ObservableObject {
             }
         }
     }
-    func chooseAndExport(_ completed: NativePublicationCompleted, privateEditor: Bool = false,
+    func chooseAndExport(_ completed: NativePublicationCompleted, owner: StaticExportOwner, privateEditor: Bool = false,
                          isCurrent: () -> Bool, inspectBudget: (() async throws -> DocumentValue)? = nil) async {
         guard canChooseExport, isCurrent() else { return }
         let generation = exportGeneration
@@ -123,11 +164,11 @@ final class StaticExportModel: ObservableObject {
         guard generation == exportGeneration, !Task.isCancelled else { return }
         let prefix = privateEditor ? "ExhibitOS-개인사본-" : "ExhibitOS-전시-"
         let output = parent.resolvingSymlinksInPath().appendingPathComponent(prefix + String(UUID().uuidString.lowercased().prefix(8)), isDirectory: true)
-        await export(completed.publication, to: output, privateEditor: privateEditor,
+        await export(completed.publication, to: output, owner: owner, privateEditor: privateEditor,
                      isCurrent: isCurrent, inspectBudget: inspectBudget)
     }
 
-    func export(_ publication: NativePublication, to output: URL, privateEditor: Bool,
+    func export(_ publication: NativePublication, to output: URL, owner: StaticExportOwner, privateEditor: Bool,
                 isCurrent: () -> Bool, inspectBudget: (() async throws -> DocumentValue)?) async {
         guard !hasUnsettledExport, !readingExportStatus, let start else { return }
         guard isCurrent() else { failure = BridgeFailure("NATIVE_PUBLICATION_STATE_CHANGED"); return }
@@ -143,26 +184,49 @@ final class StaticExportModel: ObservableObject {
             budgetInspection = (publication, report)
         }
         guard generation == exportGeneration, !Task.isCancelled, !draining else { return }
-        guard isCurrent() else {
+        guard isCurrent(), mayStart?() == true, let runtimeGeneration = currentRuntimeGeneration?() else {
             budgetInspection = nil
             failure = BridgeFailure("NATIVE_PUBLICATION_STATE_CHANGED")
             return
         }
-        startNeedsReadback = true
+        nativeStartInFlight = true
+        let attempt = StartAttempt(connection: connectionGeneration, runtimeGeneration: runtimeGeneration,
+                                   owner: owner, publication: publication,
+                                   output: output, privateEditor: privateEditor)
+        pendingStart = attempt
+        defer { nativeStartInFlight = false }
         do {
-            status = try await start(publication.publicationId, output, privateEditor)
-            startNeedsReadback = false
+            let started = try await start(publication.publicationId, output, privateEditor)
+            try resolveStart(attempt, observed: started)
             follow()
         }
         catch { failure = error as? BridgeFailure ?? BridgeFailure("NATIVE_STATIC_EXPORT_FAILED") }
     }
+    private func resolveStart(_ attempt: StartAttempt, observed: NativeStaticExportStatus?) throws {
+        guard connectionGeneration == attempt.connection, pendingStart?.id == attempt.id,
+              currentRuntimeGeneration?() == attempt.runtimeGeneration,
+              let observed, attempt.matches(observed) else {
+            throw BridgeFailure("NATIVE_STATIC_EXPORT_FAILED")
+        }
+        status = observed
+        pendingStart = nil
+        failure = nil
+    }
+
     private func readExportStatus() async {
-        guard !starting, !readingExportStatus, let read else { return }
+        guard !nativeStartInFlight, !readingExportStatus, let read else { return }
+        let connection = connectionGeneration
+        let attempt = pendingStart
         readingExportStatus = true
         defer { readingExportStatus = false }
         do {
-            status = try await read()
-            startNeedsReadback = false
+            let observed = try await read()
+            guard connection == connectionGeneration else { return }
+            if let attempt {
+                try resolveStart(attempt, observed: observed)
+            } else {
+                status = observed
+            }
             if running { follow() }
         } catch { failure = error as? BridgeFailure ?? BridgeFailure("NATIVE_STATIC_EXPORT_FAILED") }
     }
@@ -198,14 +262,14 @@ final class StaticExportModel: ObservableObject {
         let end = ContinuousClock.now.advanced(by: .seconds(15))
         do {
             // A start or Viewer open can return after Stop has invalidated its UI.
-            while starting || openingViewer || closingViewer || readingExportStatus || cancellingExport {
+            while nativeStartInFlight || openingViewer || closingViewer || readingExportStatus || cancellingExport {
                 guard ContinuousClock.now < end else { return false }
                 try await Task.sleep(for: .milliseconds(100))
             }
             await closeViewer()
             guard viewerReservation == nil else { return false }
-            if startNeedsReadback { await readExportStatus() }
-            guard !startNeedsReadback else { return false }
+            if pendingStart != nil { await readExportStatus() }
+            guard pendingStart == nil else { return false }
             guard let active = status, active.running else { return true }
             await requestCancelExport()
             while running, ContinuousClock.now < end {
@@ -224,35 +288,36 @@ final class StaticExportModel: ObservableObject {
         observed.jobId == active.jobId && observed.workspaceId == active.workspaceId
             && observed.tenantId == active.tenantId && observed.principalId == active.principalId
             && observed.publicationId == active.publicationId && observed.revisionSha256 == active.revisionSha256
-            && observed.output == active.output
-            && (observed.running || ["completed", "failed", "cancelled", "interrupted"].contains(observed.state))
+            && observed.output == active.output && (observed.privateEditor ?? false) == (active.privateEditor ?? false)
+            && observed.roomIndirect?.rawValue == active.roomIndirect?.rawValue && observed.hasConsistentOutcome
     }
 }
 
 struct NativeStaticExportView: View {
     @ObservedObject var model: StaticExportModel
     let completed: NativePublicationCompleted?
+    let owner: StaticExportOwner?
     let ready: Bool
     let inspectBudget: (NativePublicationCompleted) async throws -> DocumentValue
-    let isCurrent: (NativePublicationCompleted) -> Bool
+    let isCurrent: (NativePublicationCompleted, StaticExportOwner) -> Bool
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Divider()
             Text("정적 전시 파일 저장").font(.headline)
             Text("호스팅에 올릴 Viewer와 감상용 작품 파일을 새 폴더에 저장합니다.").foregroundStyle(.secondary)
-            if let completed, completed.publication.status == "published" {
+            if let completed, let owner, completed.publication.status == "published" {
                 let budget = model.budgetInspection(for: completed.publication)
                 if budget.attempted {
                     PreparedViewerBudgetStatusView(analysis: budget.report, calculating: model.inspectingBudget)
                 }
                 Button("정적 전시 폴더 저장…") {
                     Task {
-                        await model.chooseAndExport(completed, isCurrent: { isCurrent(completed) },
+                        await model.chooseAndExport(completed, owner: owner, isCurrent: { isCurrent(completed, owner) },
                                                     inspectBudget: { try await inspectBudget(completed) })
                     }
                 }.disabled(!ready || !model.canChooseExport)
                 Button("개인 사본 편집을 포함해 저장…") {
-                    Task { await model.chooseAndExport(completed, privateEditor: true, isCurrent: { isCurrent(completed) }) }
+                    Task { await model.chooseAndExport(completed, owner: owner, privateEditor: true, isCurrent: { isCurrent(completed, owner) }) }
                 }
                     .disabled(!ready || !model.canChooseExport)
                 Text("CC0 작품과 자료로 개인 사본을 편집할 수 있는 로컬 폴더를 만듭니다.").font(.callout).foregroundStyle(.secondary)
@@ -264,7 +329,7 @@ struct NativeStaticExportView: View {
                     .disabled(model.cancellingExport)
             }
             if let value = model.status {
-                if value.state == "completed", let receipt = value.receipt {
+                if value.state == "completed", let receipt = value.receipt, value.hasMatchingReceipt(receipt) {
                     if completed?.publication.publicationId != receipt.publicationId { Text("이전에 준비한 전시의 저장 결과입니다.").foregroundStyle(.secondary) }
                     Label(value.privateEditor == true ? "개인 사본 편집을 포함한 전시 파일 저장 완료" : "정적 전시 파일 저장 완료", systemImage: "checkmark.circle")
                     Text("파일 \(receipt.files)개 · \(ByteCountFormatter.string(fromByteCount: Int64(receipt.bytes), countStyle: .file))")

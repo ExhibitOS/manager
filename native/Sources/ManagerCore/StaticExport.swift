@@ -38,6 +38,22 @@ public struct NativeStaticExportStatus: Codable, Sendable {
     var outputParentIdentity: OutputParentIdentity? = nil
     public var running: Bool { state == "running" }
 
+    public func matchesRequest(_ publication: NativePublication, output: URL, privateEditor: Bool) -> Bool {
+        format == 1 && UUID(uuidString: jobId) != nil && hasConsistentOutcome
+            && publicationId == publication.publicationId && revisionSha256 == publication.revisionSha256
+            && self.output == output.path && (self.privateEditor ?? false) == privateEditor
+    }
+
+    public var hasConsistentOutcome: Bool {
+        if state == "completed" { return receipt.map(hasMatchingReceipt) == true }
+        return receipt == nil && (running || ["failed", "cancelled", "interrupted"].contains(state))
+    }
+
+    public func hasMatchingReceipt(_ receipt: NativeStaticExportReceipt) -> Bool {
+        state == "completed" && errorCode == nil && receipt.publicationId == publicationId
+            && receipt.revisionSha256 == revisionSha256 && receipt.output == output
+    }
+
     func canReuse(publicationId: String, output: String) throws -> Bool {
         let matches = self.publicationId == publicationId && self.output == output
         guard matches || !running else { throw BridgeFailure("AUTOMATION_EXPORT_CHANGED") }

@@ -85,6 +85,13 @@ final class PublicationModel: ObservableObject {
         guard statusVerified(completed), completed.publication.status == "published" else { return false }
         return completedRefersToSource(completed, source: source)
     }
+
+    func staticExportOwner(source: ExhibitionModel) -> StaticExportOwner? {
+        guard let state, let document = source.state, !source.busy, !source.dirty,
+              document.pending == nil, state.pending == nil, state.workspaceId == document.workspaceId,
+              state.tenantId == document.tenantId, state.principalId == document.principalId else { return nil }
+        return StaticExportOwner(workspaceId: state.workspaceId, tenantId: state.tenantId, principalId: state.principalId)
+    }
     func preparedViewerBudget(_ completed: NativePublicationCompleted, source: ExhibitionModel) async throws -> DocumentValue {
         guard let api, completedMatches(completed, source: source) else {
             throw AuthoringFailure("VIEWER_BUDGET_ANALYSIS_STALE")
@@ -433,13 +440,14 @@ struct NativePublicationView: View {
             if !model.notice.isEmpty { Text(model.notice).foregroundStyle(.secondary) }
             NativeStaticExportView(model: staticExport, completed: model.state?.completed.flatMap { completed in
                 model.completedMatches(completed, source: source) ? completed : nil
-            }, ready: ready && !model.busy && !hosting.running && !hosting.busy,
+            }, owner: model.staticExportOwner(source: source),
+                ready: ready && !model.busy && !hosting.running && !hosting.busy,
                 inspectBudget: { try await model.preparedViewerBudget($0, source: source) },
-                isCurrent: { completed in
+                isCurrent: { completed, owner in
                     !model.busy && model.state?.pending == nil && !hosting.running && !hosting.busy
-                        && model.completedMatches(completed, source: source)
+                        && model.staticExportOwner(source: source) == owner && model.completedMatches(completed, source: source)
                 })
-            NativeHostingView(model: hosting, receipt: staticExport.status?.privateEditor == true ? nil : staticExport.status?.receipt.flatMap { receipt in
+            NativeHostingView(model: hosting, receipt: staticExport.completedReceiptForHosting.flatMap { receipt in
                 model.state?.completed.flatMap { completed in
                     completed.publication.publicationId == receipt.publicationId && model.completedMatches(completed, source: source) ? receipt : nil
                 }
