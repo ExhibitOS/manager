@@ -99,7 +99,8 @@ public struct LocalAuthoringRequest: Sendable {
     }
 
     // Foundation checks JSON grammar; check names first, before duplicates collapse.
-    fileprivate static func uniqueKeys(_ text: String, maximumDepth: Int, checkedObjectDepth: Int) -> Bool {
+    static func uniqueKeys(_ text: String, maximumDepth: Int, checkedObjectDepth: Int,
+                           canonicalTopLevelIntegers: [String: UInt64] = [:]) -> Bool {
         enum Container { case object(Set<String>), array }
         let bytes = Array(text.utf8)
         var containers: [Container] = []
@@ -129,6 +130,22 @@ public struct LocalAuthoringRequest: Sendable {
                    case .object(var keys) = containers.last {
                     guard let key = try? JSONDecoder().decode(String.self, from: Data(bytes[start...index])),
                           keys.insert(key).inserted else { return false }
+                    if containers.count == 1, let expected = canonicalTopLevelIntegers[key] {
+                        var cursor = index + 1
+                        func skipWhitespace() {
+                            while cursor < bytes.count, [9, 10, 13, 32].contains(bytes[cursor]) { cursor += 1 }
+                        }
+                        skipWhitespace()
+                        guard cursor < bytes.count, bytes[cursor] == 58 else { return false }
+                        cursor += 1
+                        skipWhitespace()
+                        let number = Array(String(expected).utf8)
+                        guard cursor + number.count < bytes.count,
+                              bytes[cursor..<(cursor + number.count)].elementsEqual(number) else { return false }
+                        cursor += number.count
+                        skipWhitespace()
+                        guard cursor < bytes.count, bytes[cursor] == 44 || bytes[cursor] == 125 else { return false }
+                    }
                     containers[containers.count - 1] = .object(keys)
                     keyExpected = false
                 }

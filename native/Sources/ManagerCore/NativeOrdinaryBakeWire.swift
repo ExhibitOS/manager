@@ -37,7 +37,7 @@ enum NativeOrdinaryBakeWire {
         case settled(baseManifestSHA256: String, source: DocumentValue, plan: DocumentValue, captures: [DocumentValue])
         case rasterChunk(baseManifestSHA256: String, index: Int, offset: Int, data: Data)
 
-        func fields() throws -> [String: Any] {
+        func fields(selector: NativeOrdinaryBakeSelector? = nil) throws -> [String: Any] {
             switch self {
             case .offer:
                 return ["kind": "offer"]
@@ -45,10 +45,21 @@ enum NativeOrdinaryBakeWire {
                 guard NativeOrdinaryBakeWire.isSHA256(digest) else { throw NativeOrdinaryBakeWire.protocolFailure }
                 return ["kind": "retire-observer", "baseManifestSha256": digest]
             case .settled(let digest, let source, let plan, let captures):
-                guard NativeOrdinaryBakeWire.isSHA256(digest) else { throw NativeOrdinaryBakeWire.protocolFailure }
+                guard NativeOrdinaryBakeWire.isSHA256(digest), let selector, let job = selector.jobId else {
+                    throw NativeOrdinaryBakeWire.protocolFailure
+                }
                 var metadata = try NativeOrdinaryBakeWire.json(["source": source, "plan": plan, "captures": .array(captures)])
-                guard try JSONSerialization.data(withJSONObject: metadata, options: [.withoutEscapingSlashes]).count <= NativeOrdinaryBakeWire.planLimit
-                else { throw NativeOrdinaryBakeWire.protocolFailure }
+                var worker = metadata
+                worker["version"] = 1
+                worker["kind"] = "settled"
+                worker["jobId"] = job
+                worker["runtimeGeneration"] = selector.runtimeGeneration
+                worker["baseManifestSha256"] = digest
+                worker["status"] = "complete"
+                worker["settlementVersion"] = 1
+                worker["exchangeId"] = String(repeating: "f", count: 32)
+                guard try JSONSerialization.data(withJSONObject: worker, options: [.withoutEscapingSlashes]).count
+                    <= NativeOrdinaryBakeWire.planLimit else { throw NativeOrdinaryBakeWire.protocolFailure }
                 metadata["kind"] = "settled"
                 metadata["baseManifestSha256"] = digest
                 metadata["settlementVersion"] = 1
@@ -90,5 +101,225 @@ enum NativeOrdinaryBakeWire {
         guard data.count < lineLimit else { throw protocolFailure }
         data.append(10)
         return data
+    }
+}
+
+/// Only the original Manager owner can invalidate this send permit. A read of
+/// a previously sent request does not need a new permit.
+final class NativeOrdinaryBakeLifetime: @unchecked Sendable {
+    private let lock = NSLock()
+    private var valid = true
+    let writeCutoff: ContinuousClock.Instant
+    let drainCutoff: ContinuousClock.Instant
+
+    init(writeCutoff: ContinuousClock.Instant) {
+        self.writeCutoff = writeCutoff
+        drainCutoff = writeCutoff.advanced(by: .seconds(5))
+    }
+
+    func invalidate() {
+        lock.withLock { valid = false }
+    }
+
+    func writeBefore(_ deadline: ContinuousClock.Instant, _ write: () -> Int) throws -> Int {
+        try lock.withLock {
+            guard valid else { throw BridgeFailure("NATIVE_STATIC_STOP_PENDING") }
+            try Task.checkCancellation()
+            guard ContinuousClock.now < min(writeCutoff, deadline) else { throw BridgeFailure("NATIVE_TIMEOUT") }
+            return write()
+        }
+    }
+}
+
+extension NativeOrdinaryBakeWire {
+    static func object(_ value: DocumentValue, keys: Set<String>) throws -> [String: DocumentValue] {
+        guard case .object(let fields) = value, Set(fields.keys) == keys else { throw protocolFailure }
+        return fields
+    }
+
+    static func integer(_ value: DocumentValue?, in range: ClosedRange<Int>) throws -> Int {
+        guard let value = value?.integer, let number = Int(exactly: value), range.contains(number) else { throw protocolFailure }
+        return number
+    }
+
+    static func digest(_ value: DocumentValue?) throws -> String {
+        guard let sha = value?.string, isSHA256(sha) else { throw protocolFailure }
+        return sha
+    }
+
+    static func scope(_ selector: NativeOrdinaryBakeSelector, hasJob: Bool) -> DocumentValue {
+        var fields: [String: DocumentValue] = ["kind": .string(selector.kind), "attemptId": .string(selector.attemptId),
+                                               "runtimeGeneration": .string(selector.runtimeGeneration)]
+        if hasJob, let job = selector.jobId { fields["jobId"] = .string(job) }
+        return .object(fields)
+    }
+
+    struct Source: Equatable, Sendable {
+        let publicationId: String
+        let revisionSHA256: String
+        let indexSHA256: String
+        let bodySHA256: String
+
+        init(_ value: DocumentValue) throws {
+            let fields = try NativeOrdinaryBakeWire.object(value, keys: ["publicationId", "revisionSha256", "indexSha256", "bodySha256"])
+            guard let publication = fields["publicationId"]?.string, NativeOrdinaryBakeSelector.isCanonicalID(publication)
+            else { throw NativeOrdinaryBakeWire.protocolFailure }
+            publicationId = publication
+            revisionSHA256 = try NativeOrdinaryBakeWire.digest(fields["revisionSha256"])
+            indexSHA256 = try NativeOrdinaryBakeWire.digest(fields["indexSha256"])
+            bodySHA256 = try NativeOrdinaryBakeWire.digest(fields["bodySha256"])
+        }
+    }
+
+    struct ObserverOffer: Sendable {
+        let baseManifestSHA256: String
+        let source: Source
+        let origin: URL
+        let cookie: String
+        let planSHA256: String
+        let plan: Data
+    }
+
+    enum CaptureReply: Sendable {
+        case pending
+        case observe(ObserverOffer)
+        case observerRetired(baseManifestSHA256: String)
+        case rasterCredit(baseManifestSHA256: String, index: Int, offset: Int, maxBytes: Int)
+        case captureReturned(baseManifestSHA256: String)
+
+        init(_ value: DocumentValue, selector: NativeOrdinaryBakeSelector) throws {
+            let root = try NativeOrdinaryBakeWire.object(value, keys: ["format", "ordinaryBake", "capture"])
+            guard selector.valid, selector.jobId != nil, root["format"]?.integer == 2,
+                  root["ordinaryBake"] == NativeOrdinaryBakeWire.scope(selector, hasJob: true),
+                  let capture = root["capture"], case .object(let fields) = capture else { throw NativeOrdinaryBakeWire.protocolFailure }
+            switch fields["kind"]?.string {
+            case "pending":
+                _ = try NativeOrdinaryBakeWire.object(capture, keys: ["kind"])
+                self = .pending
+            case "observe":
+                _ = try NativeOrdinaryBakeWire.object(capture, keys: ["kind", "baseManifestSha256", "source", "origin", "cookie",
+                                               "planBytes", "planSha256", "planBase64"])
+                guard let text = fields["origin"]?.string, let components = URLComponents(string: text),
+                      let port = components.port, (1...65535).contains(port), text == "http://127.0.0.1:\(port)",
+                      let origin = components.url, let cookie = fields["cookie"]?.string,
+                      (1...4096).contains(cookie.utf8.count),
+                      cookie.utf8.allSatisfy({ (32...126).contains($0) }),
+                      let base64 = fields["planBase64"]?.string else { throw NativeOrdinaryBakeWire.protocolFailure }
+                let sha = try NativeOrdinaryBakeWire.digest(fields["planSha256"])
+                let count = try NativeOrdinaryBakeWire.integer(fields["planBytes"], in: 1...NativeOrdinaryBakeWire.planLimit)
+                self = .observe(ObserverOffer(baseManifestSHA256: try NativeOrdinaryBakeWire.digest(fields["baseManifestSha256"]),
+                                              source: try Source(fields["source"] ?? .null), origin: origin, cookie: cookie,
+                                              planSHA256: sha, plan: try NativeOrdinaryBakeWire.readPlan(base64, bytes: count, sha256: sha)))
+            case "observer-retired":
+                _ = try NativeOrdinaryBakeWire.object(capture, keys: ["kind", "baseManifestSha256"])
+                self = .observerRetired(baseManifestSHA256: try NativeOrdinaryBakeWire.digest(fields["baseManifestSha256"]))
+            case "raster-credit":
+                _ = try NativeOrdinaryBakeWire.object(capture, keys: ["kind", "baseManifestSha256", "index", "offset", "maxBytes"])
+                self = .rasterCredit(baseManifestSHA256: try NativeOrdinaryBakeWire.digest(fields["baseManifestSha256"]),
+                                     index: try NativeOrdinaryBakeWire.integer(fields["index"], in: 0...Int.max),
+                                     offset: try NativeOrdinaryBakeWire.integer(fields["offset"], in: 0...Int.max),
+                                     maxBytes: try NativeOrdinaryBakeWire.integer(fields["maxBytes"], in: 1...NativeOrdinaryBakeWire.chunkLimit))
+            case "capture-returned":
+                _ = try NativeOrdinaryBakeWire.object(capture, keys: ["kind", "baseManifestSha256"])
+                self = .captureReturned(baseManifestSHA256: try NativeOrdinaryBakeWire.digest(fields["baseManifestSha256"]))
+            default:
+                throw NativeOrdinaryBakeWire.protocolFailure
+            }
+        }
+    }
+}
+
+extension NativeOrdinaryBakeWire {
+    struct CompletedReceipt: Equatable, Sendable {
+        let export: NativeStaticExportReceipt
+        let runtimeManifestSHA256: String
+        let baseManifestSHA256: String
+        let bodySHA256: String
+        let rootDevice: UInt64
+        let rootInode: UInt64
+
+        init(_ value: DocumentValue, status: NativeStaticExportStatus) throws {
+            let fields = try NativeOrdinaryBakeWire.object(value, keys: ["publicationId", "revisionSha256", "indexSha256", "manifestSha256",
+                                                 "files", "bytes", "output", "ordinaryBake"])
+            let proof = try NativeOrdinaryBakeWire.object(fields["ordinaryBake"] ?? .null,
+                                   keys: ["kind", "settlement", "runtimeManifestSha256", "baseManifestSha256",
+                                          "bodySha256", "rootIdentity"])
+            let root = try NativeOrdinaryBakeWire.object(proof["rootIdentity"] ?? .null, keys: ["device", "inode"])
+            guard proof["kind"]?.string == NativeOrdinaryBakeSelector.mode, proof["settlement"]?.string == "complete",
+                  let device = Self.positiveDecimal(root["device"]), let inode = Self.positiveDecimal(root["inode"]),
+                  let receipt = status.receipt, receipt.publicationId == status.publicationId,
+                  receipt.revisionSha256 == status.revisionSha256, receipt.output == status.output,
+                  receipt.files > 0, receipt.bytes > 0, receipt.indirectBake == nil,
+                  NativeOrdinaryBakeWire.isSHA256(receipt.indexSha256), NativeOrdinaryBakeWire.isSHA256(receipt.manifestSha256) else { throw NativeOrdinaryBakeWire.protocolFailure }
+            export = receipt
+            runtimeManifestSHA256 = try NativeOrdinaryBakeWire.digest(proof["runtimeManifestSha256"])
+            baseManifestSHA256 = try NativeOrdinaryBakeWire.digest(proof["baseManifestSha256"])
+            bodySHA256 = try NativeOrdinaryBakeWire.digest(proof["bodySha256"])
+            rootDevice = device
+            rootInode = inode
+        }
+
+        private static func positiveDecimal(_ value: DocumentValue?) -> UInt64? {
+            guard let text = value?.string, let number = UInt64(text), number > 0, String(number) == text else { return nil }
+            return number
+        }
+    }
+
+    enum StatusReply: Sendable {
+        case notAllocated
+        case admitted(NativeStaticExportStatus, retainedReceipt: CompletedReceipt?)
+        case completed(NativeStaticExportStatus, CompletedReceipt)
+
+        init(_ data: Data, selector: NativeOrdinaryBakeSelector) throws {
+            let value = try JSONDecoder().decode(DocumentValue.self, from: data)
+            guard selector.valid, case .object(let fields) = value, fields["format"]?.integer == 2,
+                  fields["ordinaryBake"] == NativeOrdinaryBakeWire.scope(selector, hasJob: false) else { throw NativeOrdinaryBakeWire.protocolFailure }
+            if fields["state"]?.string == "not-allocated" {
+                _ = try NativeOrdinaryBakeWire.object(value, keys: ["format", "state", "ordinaryBake"])
+                guard selector.jobId == nil else { throw NativeOrdinaryBakeWire.protocolFailure }
+                self = .notAllocated
+                return
+            }
+            let required: Set<String> = ["format", "jobId", "workspaceId", "tenantId", "principalId",
+                                         "publicationId", "revisionSha256", "output", "state", "ordinaryBake"]
+            let allowed = required.union(["outputParentIdentity", "privateEditor", "receipt", "errorCode"])
+            let actual = Set(fields.keys)
+            guard required.isSubset(of: actual), actual.isSubset(of: allowed) else {
+                throw NativeOrdinaryBakeWire.protocolFailure
+            }
+            let status = try JSONDecoder().decode(NativeStaticExportStatus.self, from: data)
+            guard NativeOrdinaryBakeSelector.isCanonicalID(status.jobId),
+                  selector.jobId.map({ status.jobId == $0 }) ?? true,
+                  NativeOrdinaryBakeSelector.isCanonicalID(status.publicationId), NativeOrdinaryBakeWire.isSHA256(status.revisionSha256),
+                  status.output.hasPrefix("/"), status.privateEditor != true, status.roomIndirect == nil else { throw NativeOrdinaryBakeWire.protocolFailure }
+            if status.state == "completed" {
+                guard status.errorCode == nil, let receipt = fields["receipt"] else { throw NativeOrdinaryBakeWire.protocolFailure }
+                self = .completed(status, try CompletedReceipt(receipt, status: status))
+                return
+            }
+            guard status.hasConsistentOutcome else { throw NativeOrdinaryBakeWire.protocolFailure }
+            let retainedReceipt = try status.receipt.map { _ in try CompletedReceipt(fields["receipt"] ?? .null, status: status) }
+            self = .admitted(status, retainedReceipt: retainedReceipt)
+        }
+    }
+
+    enum Reply: Sendable {
+        case status(StatusReply)
+        case capture(CaptureReply)
+    }
+
+    static func replyEnvelope(_ bytes: Data, id: UInt64) throws -> [String: Any] {
+        guard let text = String(data: bytes, encoding: .utf8),
+              LocalAuthoringRequest.uniqueKeys(text, maximumDepth: 64, checkedObjectDepth: 64,
+                                              canonicalTopLevelIntegers: ["version": 1, "id": id]),
+              let reply = try JSONSerialization.jsonObject(with: bytes) as? [String: Any],
+              (reply["version"] as? Int) == 1, (reply["id"] as? UInt64) == id else { throw protocolFailure }
+        if Set(reply.keys) == ["version", "id", "result"] { return reply }
+        guard Set(reply.keys) == ["version", "id", "error"],
+              let error = reply["error"] as? [String: String], Set(error.keys) == ["code"],
+              let code = error["code"], (1...96).contains(code.utf8.count),
+              code.utf8.allSatisfy({ (65...90).contains($0) || (48...57).contains($0) || $0 == 95 })
+        else { throw protocolFailure }
+        return reply
     }
 }
