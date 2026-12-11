@@ -714,7 +714,8 @@ extension NativeBridge {
     /// No payload is accepted here: a continuation can only finish the exact original bytes and receive their reply.
     func continueOrdinaryBakeLine(_ context: Context, selector: NativeOrdinaryBakeSelector,
                                   lifetime: NativeOrdinaryBakeLifetime, command: String) throws -> NativeOrdinaryBakeWire.Reply {
-        guard let line = ordinaryBakeLine, line.activeId == context.activeId, line.selectionToken == context.selectionToken,
+        guard let line = ordinaryBakeLine, line.viewerIdentifier == nil,
+              line.activeId == context.activeId, line.selectionToken == context.selectionToken,
               line.command == command, line.selector == selector, line.lifetime === lifetime, !line.damaged else {
             throw BridgeFailure("NATIVE_STATIC_STOP_PENDING")
         }
